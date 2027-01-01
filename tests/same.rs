@@ -35,7 +35,9 @@ fn output_is_the_same_everywhere() {
         (48000, 1, Mode::Cbr(64), 0x9c4cd54dccbbb876),
         (96000, 2, Mode::Cbr(320), 0xe3a21e844c1c8a3e),
         (32000, 2, Mode::Abr(100), 0x191771fe4f066dca),
-        (44100, 2, Mode::Vbr(0.0), 0xa75822f696f6553f),
+        (44100, 2, Mode::Vbr(0.0), 0x2aac96dc178b5ed1),
+        (44100, 2, Mode::Vbr(0.213), 0xef03027aac922fbc),
+        (48000, 2, Mode::Vbr(1.0), 0xcc3e4fc754ff372c),
         (48000, 1, Mode::Vbr(5.0), 0x53f7c86714528b11),
     ];
     #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
@@ -45,7 +47,9 @@ fn output_is_the_same_everywhere() {
         (48000, 1, Mode::Cbr(64), 0x0d3c78ab68894fae),
         (96000, 2, Mode::Cbr(320), 0xee471acbec919e67),
         (32000, 2, Mode::Abr(100), 0x53fecaa0fe661586),
-        (44100, 2, Mode::Vbr(0.0), 0x78d44af7e9fc4f77),
+        (44100, 2, Mode::Vbr(0.0), 0xd421413b49231fea),
+        (44100, 2, Mode::Vbr(0.213), 0x40524dc821493563),
+        (48000, 2, Mode::Vbr(1.0), 0x64a6d37c17daefe6),
         (48000, 1, Mode::Vbr(5.0), 0x72bc3fed9cbe7795),
     ];
     let mut wrong = 0;

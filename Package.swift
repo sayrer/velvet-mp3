@@ -8,8 +8,8 @@ let encoder: Target = Context.environment["VELVET_LOCAL"] != nil
     ? .binaryTarget(name: "CVelvetMP3", path: "swift/CVelvetMP3.xcframework")
     : .binaryTarget(
         name: "CVelvetMP3",
-        url: "https://github.com/marcoarment/velvet-mp3/releases/download/v0.1.1/CVelvetMP3.xcframework.zip",
-        checksum: "b789846233055bdacfdc04f7832b16998f47272229da6e34ffbcdb8d1ccb47c8"
+        url: "https://github.com/marcoarment/velvet-mp3/releases/download/v0.1.2/CVelvetMP3.xcframework.zip",
+        checksum: "00644d1cdf3d1a69ac46ba2dab3af111a2c3f0175f3adf2c454db1b688b69d6b"
     )
 
 let package = Package(

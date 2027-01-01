@@ -55,14 +55,14 @@ dependencies = [
 
 [[package]]
 name = "velvetmp3"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "velvetmp3-c"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "velvetmp3",
 ]

@@ -152,6 +152,28 @@ const VBR_KBPS: [f32; 10] = [238.0, 206.0, 177.0, 161.0, 143.0, 123.0, 107.0, 94
 /// Prices of a bit that give the same.
 const VBR_PRICES: [f32; 10] = [0.001970, 0.003487, 0.006012, 0.008578, 0.012555, 0.019498, 0.029186, 0.040488, 0.066715, 0.131392];
 
+// At 44.1 and 48 kHz the last long band starts near 16 kHz. The threshold
+// in quiet there is already 66 dB SPL, so it can drown out the masking model.
+// Protect that band at the highest VBR settings. Phase out the change by V2.
+fn treble_ceiling(q: f32) -> f32 {
+    40.0 + 16.0 * (q - 0.25).max(0.0)
+}
+
+// Reprice the bits spent on treble. Keep the measured point at the VBR
+// setting used for the size-matched listening test.
+fn treble_price(q: f32) -> f32 {
+    const MATCH: f32 = 0.213;
+    const PRICE: f32 = 0.0026788197;
+    let (a, b, t) = if q < MATCH {
+        (0.002350, PRICE, q / MATCH)
+    } else if q < 1.0 {
+        (PRICE, 0.003674, (q - MATCH) / (1.0 - MATCH))
+    } else {
+        (0.003674, VBR_PRICES[2], q - 1.0)
+    };
+    a * (b / a).p_pow(t)
+}
+
 /// Threshold in quiet as energy per MDCT line, for lines scaled to a full scale of 1.
 fn quiet(line: usize, rate: f32) -> f32 {
     let k = ((line as f32 + 0.5) * rate / 1152.0).max(20.0) / 1000.0;
@@ -1481,14 +1503,31 @@ impl Encoder {
         let rate = RATES.iter().position(|&r| r == sample_rate).ok_or(Error::SampleRate)?;
         let model = Model::new(rate, sample_rate as f32, channels, kbps, matches!(s.mode, Mode::Abr(_)));
         let tables = Tables::new(kbps, channels, sample_rate as f32, vbr);
+        let treble = match s.mode {
+            Mode::Vbr(q) if q < 2.0 && sample_rate > 32000 => Some(q),
+            _ => None,
+        };
         let base = match s.mode {
             Mode::Cbr(_) | Mode::Abr(_) => tables.base,
             Mode::Vbr(_) if tables.shape.vbr > 0.0 => tables.shape.vbr,
             // the bits that a lower sample rate saves go into quality
-            Mode::Vbr(q) => at_quality(&VBR_PRICES, q) * if sample_rate < input_rate.min(44100) { 0.62 } else { 1.0 },
+            Mode::Vbr(q) => {
+                let price = treble.map_or_else(|| at_quality(&VBR_PRICES, q), treble_price);
+                price * if sample_rate < input_rate.min(44100) { 0.62 } else { 1.0 }
+            }
         };
+        let ceiling = treble.map(|q| math::db(treble_ceiling(q) - 104.0));
         let band_quiet = |a: usize, b: usize, scale: usize| {
-            (a..b).map(|i| quiet(i * scale + scale / 2, sample_rate as f32)).fold(f32::MAX, f32::min) * (b - a) as f32
+            // Short bands can straddle the cutoff. Cap each line before taking the minimum.
+            let threshold = |i: usize| {
+                let line = i * scale + scale / 2;
+                let power = quiet(line, sample_rate as f32);
+                match ceiling {
+                    Some(limit) if line * sample_rate as usize >= 15900 * 1152 => power.min(limit),
+                    _ => power,
+                }
+            };
+            (a..b).map(threshold).fold(f32::MAX, f32::min) * (b - a) as f32
         };
         let layouts = [Block::Long, Block::Start, Block::Short, Block::Stop].map(|b| Arc::new(Layout::new(b, rate, &tables.shape)));
         let bank = Filterbank::new();
@@ -2785,6 +2824,19 @@ pub fn encode(pcm: &[Vec<f32>], sample_rate: u32, s: &Settings) -> Result<(Vec<u
 mod tests {
     use super::{safe_parts, Encoder, Mode, Settings};
     use alloc::vec::Vec;
+
+    #[test]
+    fn high_vbr_joins_the_standard_curve_at_v2() {
+        use super::{at_quality, treble_ceiling, treble_price, VBR_PRICES};
+        assert_eq!(treble_ceiling(0.213), 40.0);
+        assert_eq!(treble_price(0.213), 0.0026788197);
+        for i in 0..2000 {
+            let q = i as f32 * 0.001;
+            assert!(treble_price(q) < treble_price(q + 0.001));
+            assert!(treble_ceiling(q) <= treble_ceiling(q + 0.001));
+        }
+        assert!((treble_price(2.0) - at_quality(&VBR_PRICES, 2.0)).abs() < 1e-8);
+    }
 
     /// The controller of the average bitrate on frames that are all alike, for `days` at 44.1 kHz.
     /// Returns the least and the most bits of a frame after the first hour, relative to the target.

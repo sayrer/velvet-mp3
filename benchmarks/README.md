@@ -8,11 +8,13 @@ Music tooltips compare the visible lines at the same actual bitrate. Points that
 
 At **64 kbps CBR** on the balanced set, the four-metric estimate put Velvet at 91.3 LAME-equivalent kbps, FLAME at 87.5, Apple HE-AAC at 90.7 and Opus (VBR) at 106.4. At **128 kbps**, the estimates were 184.4 for Velvet, 171.8 for FLAME and 183.7 for Opus (VBR). The estimates flatten when scores exceed the tested LAME range.
 
-At the **LAME V0 music budget** of 248.7 actual kbps, Velvet V0.213 had lower spectral error and magnitude NMR than LAME on all 32 clips. ViSQOL favored LAME on those same 32 clips. Velvet had the lowest mean CDPAM distance, beating LAME on 27 of 32 clips. Opus had the highest mean ViSQOL and lowest mean Zimtohrli distance. These findings use different metrics from the listener-model results in the project README.
+At the **LAME V0 music budget** of 248.7 actual kbps, Velvet V0.213 used 0.018% fewer bytes than LAME across 32 clips. Velvet led LAME on all five averages. It scored better on 30 clips for ViSQOL, 20 for CDPAM, 31 for Zimtohrli, 32 for spectral error and 31 for magnitude NMR. Opus had the highest mean ViSQOL. Velvet led on the other four measures.
+
+Compared with Velvet 0.1.1 at V0.213, mean ViSQOL rose from 4.437 to 4.629 and Zimtohrli distance fell from 0.125 to 0.056. The other measures favored 0.1.1. CDPAM distance rose from 3.066 to 3.592, spectral error rose from 0.148 to 0.165 dB and magnitude NMR rose from −16.41 to −15.83 dB. These scores do not establish an audible preference.
 
 | LAME budget | Actual kbps | Velvet pts/MB | LAME pts/MB | Opus pts/MB |
 |---|---:|---:|---:|---:|
-| V0 | 248.7 | 7.37 | 7.65 | 7.93 |
+| V0 | 248.7 | 7.78 | 7.65 | 7.93 |
 | V2 | 183.0 | 9.70 | 9.94 | 10.75 |
 | V4 | 146.7 | 11.86 | 11.77 | 13.34 |
 | V6 | 109.5 | 15.53 | 14.45 | 17.41 |
@@ -35,12 +37,24 @@ GitHub Pages serves the root of `main`. The home page forwards to the interactiv
 
 ## What was tested
 
-The 31 December 2026 run used agent2, an Apple M5 Max running macOS 27.3.1. Velvet was built from the working tree with default features, `cargo build --locked --release`, rustc 1.101.0. The digests below identify it. All 3,264 files were encoded and scored again. Every LAME, FLAME and Opus score matched the run of 30 December exactly. HE-AAC varied by at most 0.003 in ViSQOL.
+On 1 January 2027, 42 available Macs in the scribe fleet re-encoded and scored all 3,264 files. Each worker verified the input digests. Velvet was built from the working tree with default features, `cargo build --locked --release`, rustc 1.101.0. The digests below identify the build.
+
+The highest VBR settings now lower the threshold in quiet above 15.9 kHz at 44.1 and 48 kHz. We used the 32 music clips to adjust bit allocation for comparable total sizes at V0, V0.213 and V1. The change tapers out by V2. The music set therefore measures the effect of tuning on these clips. We also checked all 28 full-length excerpts from a separate music set (hold4), with no further size adjustments.
+
+At V0.213 on this second set, Velvet used 2.7% fewer bytes than 0.1.1 and 1.6% more than LAME V0. The averages showed the same tradeoff as on the main set. Two quiet clips had no eligible frames in at least one channel for magnitude NMR, and one had no eligible spectral bands. We omitted missing measurements for all three encoders on the affected metric only.
+
+| Second set | Mean bytes | ViSQOL ↑ (28) | CDPAM ↓ (28) | Zimtohrli ↓ (28) | Spectral error ↓ (27) | Magnitude NMR ↓ (26) |
+|---|---:|---:|---:|---:|---:|---:|
+| Velvet V0.213 | 462,118 | 4.664 | 3.139 | 0.048 | 0.178 | −15.43 |
+| Velvet 0.1.1 V0.213 | 474,795 | 4.513 | 2.989 | 0.086 | 0.156 | −16.17 |
+| LAME V0 | 454,788 | 4.581 | 3.818 | 0.095 | 0.331 | −13.51 |
+
+### Build identifiers
 
 | Input | SHA-256 |
 |---|---|
-| Velvet source list¹ | `5134e2124c60188a6175920382b0e0fef7c0df8a371bd276b8e0835f8b18e47b` |
-| Velvet executable | `eadbc98afaba13696095f5097ef93c882d5a0c4e96381c27d7d001c431c15387` |
+| Velvet source list¹ | `3691a8c36fa531532cad5edf4121af0dc1dcca57c71a71780e9dc652627366af` |
+| Velvet executable | `ccf4ba2bcd1649af4f415212a18b2008bdfc4b7d949e55cb80f83910ea34d8e3` |
 | Stock LAME 4.1 beta 1 | `cda276af665e92e66d0589eedd4e63162cca8319be37e47c207a38ea09606fda` |
 | FLAME, 18 December comparison build | `8cb7763250fe21079ca6179a5d23f37bb621c04cc99e7a1cef54f5e81c93a36e` |
 
@@ -70,6 +84,14 @@ The 1,440 music encodes include V0 through V9 for both MP3 encoders, 15 unconstr
 
 All ten total sizes differ from the corresponding LAME total by less than 0.04%. That guarantee applies only to the full music set. Tags and container overhead have a bigger effect on these short files than on whole songs.
 
+## Speed
+
+[Raw timings](timings.csv) cover 114 runs on agent2, an Apple M5 Max, on 1 January 2027. Each run started with at least 92% CPU idle. We repeated and trimmed a 44.1 kHz stereo music excerpt to 600 seconds and wrote PCM16 WAV (SHA-256 `3505bc1f5e786e1b0744e624983d6209565da6a1cfb3ef01a4c568820037dfad`). The table in the project README divides 600 by the median wall time of three CLI runs, varying their order. Velvet used `-q -t 1` or `-q -t 18`. LAME used `--silent` and, for CBR, `--cbr -q 2 -m j --resample 44100`. A dash indicates an untested setting.
+
+For each build and setting, the Velvet output hashes matched across all repetitions and both thread counts. CBR, ABR and V2 also matched 0.1.1 byte for byte.
+
+The cost depends on the recording. On the 32 music excerpts, [compare.py](../tools/compare.py) measured 8.3% more cycles at V0, 6.8% more at V0.213, 1.8% more at V1 and less than 0.1% change at V2. This single-thread test on the same idle M5 Max kept 596 of 768 pairs after excluding pairs that ran on different core types. On the tool’s three generated inputs V0 used 9.2% fewer cycles, so those inputs alone would have predicted the wrong direction.
+
 ## Interpreting the scores
 
 The pipeline decodes MP3 through SoundFile, AAC through Core Audio and Opus through opusdec. It resamples to the source rate as needed, cross-correlates the downmixes within ±4,500 samples and fits one stereo gain on the scored interior. The results describe these excerpts and model predictions. They cannot establish audible differences, particularly at high rates where some measures saturate.
@@ -84,7 +106,7 @@ The pipeline decodes MP3 through SoundFile, AAC through Core Audio and Opus thro
 
 The private audio, benchmark tools and comparator executables are external to Velvet. Use the FLAME repository’s measurement scripts in `benchmarks/comparison/run` at revision `7f495df`. Only the measurement helpers and prebuilt comparator executables are used. Keep the encoder clean room intact.
 
-The run used Python 3.11, NumPy 2.4.6, SciPy 1.17.1, SoundFile 0.14.0, soxr 1.2.0, CDPAM 0.0.6 and PyTorch 2.15.0 on MPS. ViSQOL was revision `aeb3559`. For throughput, the run used an equivalent vectorized implementation of the gammatone filter bank on agent2. The standard binary gave identical ViSQOL output for the 21 Velvet files checked, as it had for 24 speech and 12 music files in the earlier run. For all 1,008 comparable LAME, FLAME and Opus VBR encodes, the four core scores agreed with the published FLAME results to rounding. Keeping the MP3 headers can change the reported lag and byte count. The standard binary works with the scripts below. Zimtohrli was revision `3cd63ca` with Highway `2fb1869`.
+The run used Python 3.11, NumPy 2.4.6, SciPy 1.17.1, SoundFile 0.14.0, soxr 1.2.0, CDPAM 0.0.6 and PyTorch 2.15.0 on CPU with one thread per worker. CPU and GPU inference can give slightly different CDPAM distances. ViSQOL used revision `aeb3559` with the vectorized gammatone filter bank from the previous run. The standard binary also works with the scripts below. Workers called Zimtohrli in process using revision `3cd63ca` with Highway `2fb1869`.
 
 Set `AUDIO` to the directory containing `clips`, `hold2` and `hold3`, and point `LAME`, `FLAME` and `VELVET` at the CLI binaries by absolute path. Set `VISQOL_HOME` to the checkout with `bazel-bin/visqol` and its model. Set `FLAME_REPO`, `ZIM_REPO` and `HIGHWAY` to the respective checkouts. Run from the Velvet project root in the scoring environment.
 
