@@ -1487,11 +1487,15 @@ pub struct Encoder {
     /// Frames decided together, and frames looked at beyond those.
     chunk: usize,
     look: usize,
-    shared: Shared,
-    model: Model,
+    shared: Arc<Shared>,
+    model: Arc<Model>,
     listener: model::State,
     /// Short windows of the last granule that was analysed, and of the one after it.
     windows: Vec<Windows>,
+    /// What `hear` found for the chunk after this one, while this one was decided: the first of its frames,
+    /// counted from the start of the stream, and their number.
+    #[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+    heard: Option<(u64, usize, Vec<Frame>, Vec<Subbands>)>,
     /// Workspaces of the model, kept from chunk to chunk.
     #[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
     spaces: Spaces<alloc::boxed::Box<PsyScratch>>,
@@ -1632,10 +1636,11 @@ impl Encoder {
             side: if channels == 2 { 32 } else { 17 },
             chunk,
             look,
-            shared,
-            model,
+            shared: Arc::new(shared),
+            model: Arc::new(model),
             listener: Default::default(),
             windows: Vec::new(),
+            heard: None,
             spaces: Spaces::new(threads),
             convert: (sample_rate != input_rate).then(|| Resampler::new(input_rate, sample_rate, channels)),
             input: Input { pcm: vec![vec![0.0; FRONT + LEAD]; channels], start: 0 },
@@ -1753,7 +1758,10 @@ impl Encoder {
             }
             self.samples += (self.input.end() - before) as u64;
             from = to;
-            while self.input.end() >= CENTRE + 1152 * (self.first + self.chunk + self.look - 1) + NEED {
+            // With several threads a chunk waits for the next piece where there is one, so that the chunk after
+            // it can be heard beside it. All that the input allows is still encoded before this returns.
+            let enough = |e: &Self, chunks: usize| e.input.end() >= CENTRE + 1152 * (e.first + chunks * e.chunk + e.look - 1) + NEED;
+            while enough(self, 1) && (from >= len || self.threads <= 1 || enough(self, 2)) {
                 self.advance_pooled(self.chunk + self.look, false, out);
             }
         }
@@ -2057,33 +2065,22 @@ impl Encoder {
         let have = self.ahead.len();
         #[cfg(all(feature = "apple", target_vendor = "apple"))]
         let (psy, pending_fb) = self.listen(first + have, known - have);
-        // The filterbank needs only the input, so it runs beside the model: each start of the threads costs time.
         #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
         let (psy, subbands) = {
-            let (shared, model, input, threads) = (&self.shared, &self.model, &self.input, self.threads);
-            let (listener, windows, spaces) = (&mut self.listener, &mut self.windows, &self.spaces);
             let (f0, n) = (first + have, known - have);
-            let n_gr = if n == 0 { 0 } else { 2 * n + 1 };
             let old = core::mem::take(&mut self.old);
-            let (psy, (subbands, ())) = both(
-                threads,
-                || Self::listen(model, input, shared.channels == 2, threads, spaces, listener, windows, f0, n),
-                || {
-                    both(
-                        threads,
-                        || {
-                            parallel(n_gr * shared.channels, threads, |k| {
-                                let (ch, g) = (k / n_gr, k % n_gr);
-                                let mut s = [[0.0f32; 18]; 32];
-                                shared.bank.subbands(input.at(ch, BASE + (2 * f0 + g) * LINES, LINES + 480), &mut s);
-                                s
-                            })
-                        },
-                        move || drop(old),
-                    )
-                },
-            );
-            (psy, subbands)
+            match self.heard.take() {
+                Some((from, frames, psy, subbands)) => {
+                    // The model has gone on from there, so nothing else can be right.
+                    assert!(from == self.origin + f0 as u64 && frames == n, "heard other frames than the chunk needs");
+                    self.old = old; // freed beside the analysis
+                    (psy, subbands)
+                }
+                None => {
+                    let (listener, windows) = (&mut self.listener, &mut self.windows);
+                    Self::hear(&self.shared, &self.model, &self.input, self.threads, &self.spaces, listener, windows, f0, n, old)
+                }
+            }
         };
         let surges = self.shared.surges(&mut self.before, &psy);
         let (shared, lowest) = (&self.shared, self.lowest);
@@ -2226,32 +2223,59 @@ impl Encoder {
                 });
                 let abr_steady = self.abr_steady;
                 let is_cbr = matches!(self.mode, Mode::Cbr(_));
-                self.ahead.extend(parallel(psy.len(), self.threads, |i| {
-                    let sb0 = &subbands[2 * i..2 * i + 3];
-                    if channels == 2 {
-                        shared.analyze(&[sb0, &subbands[n_gr + 2 * i..n_gr + 2 * i + 3]], &psy[i], &surges[i], lowest, abr_steady, is_cbr)
-                    } else {
-                        shared.analyze(&[sb0], &psy[i], &surges[i], lowest, abr_steady, is_cbr)
-                    }
-                }));
+                let analyze = || {
+                    parallel(psy.len(), self.threads, |i| {
+                        let sb0 = &subbands[2 * i..2 * i + 3];
+                        if channels == 2 {
+                            shared.analyze(&[sb0, &subbands[n_gr + 2 * i..n_gr + 2 * i + 3]], &psy[i], &surges[i], lowest, abr_steady, is_cbr)
+                        } else {
+                            shared.analyze(&[sb0], &psy[i], &surges[i], lowest, abr_steady, is_cbr)
+                        }
+                    })
+                };
+                #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+                let analyses = {
+                    let old = core::mem::take(&mut self.old);
+                    both(self.threads, analyze, move || drop(old)).0
+                };
+                #[cfg(all(feature = "apple", target_vendor = "apple"))]
+                let analyses = analyze();
+                self.ahead.extend(analyses);
             }
         }
         self.psy.extend(psy);
         self.surge.extend(surges);
 
-        let mut levels = match self.mode {
-            Mode::Cbr(kbps) => self.constant(kbps, chunk, known),
-            _ => self.variable(chunk, known),
+        // While this chunk is decided, which is partly the work of one thread, the others hear the next one, where
+        // the input is there already. The model goes through the same frames in the same order as without this.
+        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+        let ahead_of_time = {
+            let next = first + chunk;
+            self.threads > 1 && !last && chunk == self.chunk && known == chunk + self.look && self.input.end() >= CENTRE + 1152 * (next + chunk + self.look - 1) + NEED
         };
-        let written = core::mem::take(&mut self.bodies);
-        let mut bodies = if written.len() == chunk && chunk > 0 {
-            written
+        #[cfg(all(feature = "apple", target_vendor = "apple"))]
+        let ahead_of_time = false;
+        let (mut levels, mut bodies) = if ahead_of_time {
+            #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+            {
+                let (mut listener, mut windows) = (core::mem::take(&mut self.listener), core::mem::take(&mut self.windows));
+                let input = core::mem::replace(&mut self.input, Input { pcm: Vec::new(), start: 0 });
+                let spaces = core::mem::replace(&mut self.spaces, Spaces::new(0));
+                let (shared, model, threads) = (self.shared.clone(), self.model.clone(), self.threads);
+                let (f0, n) = (first + known, chunk);
+                let (decided, (psy, subbands)) = both(
+                    threads,
+                    || self.decide(chunk, known),
+                    || Self::hear(&shared, &model, &input, threads, &spaces, &mut listener, &mut windows, f0, n, Default::default()),
+                );
+                self.heard = Some((self.origin + f0 as u64, n, psy, subbands));
+                (self.listener, self.windows, self.input, self.spaces) = (listener, windows, input, spaces);
+                decided
+            }
+            #[cfg(all(feature = "apple", target_vendor = "apple"))]
+            unreachable!()
         } else {
-            parallel(chunk, self.threads, |i| {
-                let mut w = BitWriter::with_capacity(levels[i].point.bytes + 8);
-                self.shared.write(&self.ahead[i], &levels[i], &mut w);
-                w.bytes
-            })
+            self.decide(chunk, known)
         };
         let mut bytes = 0;
         for (i, (body, l)) in bodies.iter_mut().zip(&mut levels).enumerate() {
@@ -2299,6 +2323,64 @@ impl Encoder {
             self.origin += self.turn as u64;
             self.input.start -= 1152 * self.turn;
         }
+    }
+
+    /// The levels of the frames of a chunk, and their main data.
+    fn decide(&mut self, chunk: usize, known: usize) -> (Vec<Level>, Vec<Vec<u8>>) {
+        let levels = match self.mode {
+            Mode::Cbr(kbps) => self.constant(kbps, chunk, known),
+            _ => self.variable(chunk, known),
+        };
+        let written = core::mem::take(&mut self.bodies);
+        let bodies = if written.len() == chunk && chunk > 0 {
+            written
+        } else {
+            parallel(chunk, self.threads, |i| {
+                let mut w = BitWriter::with_capacity(levels[i].point.bytes + 8);
+                self.shared.write(&self.ahead[i], &levels[i], &mut w);
+                w.bytes
+            })
+        };
+        (levels, bodies)
+    }
+
+    /// What the model hears in `n` frames from frame `f0`, and their subbands: all granules of the first channel,
+    /// then those of the second. The filterbank needs only the input, so it runs beside the model: each start of
+    /// the threads costs time. `old` is freed beside them.
+    #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+    #[allow(clippy::too_many_arguments)]
+    fn hear(
+        shared: &Shared,
+        model: &Model,
+        input: &Input,
+        threads: usize,
+        spaces: &Spaces<alloc::boxed::Box<PsyScratch>>,
+        listener: &mut model::State,
+        windows: &mut Vec<model::Windows>,
+        f0: usize,
+        n: usize,
+        old: (Vec<Analysis>, Vec<Level>),
+    ) -> (Vec<Frame>, Vec<Subbands>) {
+        let n_gr = if n == 0 { 0 } else { 2 * n + 1 };
+        let (psy, (subbands, ())) = both(
+            threads,
+            || Self::listen(model, input, shared.channels == 2, threads, spaces, listener, windows, f0, n),
+            || {
+                both(
+                    threads,
+                    || {
+                        parallel(n_gr * shared.channels, threads, |k| {
+                            let (ch, g) = (k / n_gr, k % n_gr);
+                            let mut s = [[0.0f32; 18]; 32];
+                            shared.bank.subbands(input.at(ch, BASE + (2 * f0 + g) * LINES, LINES + 480), &mut s);
+                            s
+                        })
+                    },
+                    move || drop(old),
+                )
+            },
+        );
+        (psy, subbands)
     }
 
     /// Puts the main data of frame `i` of the chunk into the stream, and queues its header. Returns the size of
