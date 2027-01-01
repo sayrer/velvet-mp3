@@ -217,6 +217,24 @@ struct Level {
 /// Weight of each long band in both granules of a frame.
 type Surge = [[f32; 22]; 2];
 
+/// What is known of the frames of the next chunk before its turn.
+#[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+struct Heard {
+    /// The first of the frames, counted from the start of the stream, and their number.
+    from: u64,
+    frames: usize,
+    psy: Vec<Frame>,
+    /// Empty where `prepped` has what comes of them.
+    subbands: Vec<Subbands>,
+    /// For a constant bitrate: the surges, and what `analyze` can do before it knows `lowest`.
+    surges: Vec<Surge>,
+    prepped: Option<Vec<Prep>>,
+}
+
+/// What `Shared::analyze_prep` finds of a frame: its granules as L/R and as M/S, its blocks, which of the two
+/// sets to keep, and the price of VBR.
+type Prep = (Vec<Vec<Granule>>, [Block; 2], [bool; 2], Option<f32>);
+
 /// What the model says about a frame.
 struct Frame {
     gr: [model::Granule; 2],
@@ -662,7 +680,11 @@ impl Shared {
     /// `sb`: precomputed subband samples `[channel][0..3]` for granules `2*f..=2*f+2`.
     /// `lowest`: first level that is worth a look.
     fn analyze(&self, sb: &[&[Subbands]], psy: &Frame, surge: &Surge, lowest: usize, abr_steady: bool, is_cbr: bool) -> Analysis {
-        let (mut sets, blocks, keep, vbr_price) = self.analyze_prep(sb, psy, surge);
+        self.analyze_rest(self.analyze_prep(sb, psy, surge), lowest, abr_steady, is_cbr)
+    }
+
+    /// The part of `analyze` that depends on `lowest`, which the chunk before sets.
+    fn analyze_rest(&self, (mut sets, blocks, keep, vbr_price): Prep, lowest: usize, abr_steady: bool, is_cbr: bool) -> Analysis {
         // Levels that are measured step by step; the curves are coarser above. CBR stays close to `lowest`, and so does ABR
         // once its price is known. Before that the price may be far up.
         let hi_span = if abr_steady {
@@ -1028,6 +1050,38 @@ fn parallel_with<S, T: Send>(n: usize, threads: usize, _spaces: &Spaces<S>, make
         return (0..n).map(|i| f(&mut space, i)).collect();
     }
     parallel(n, threads, |i| f(&mut make(), i))
+}
+
+/// A value that one of the items of `parallel` takes away.
+#[cfg(feature = "std")]
+#[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+struct Lent<T>(std::sync::Mutex<Option<T>>);
+
+#[cfg(feature = "std")]
+#[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+impl<T> Lent<T> {
+    fn new(value: Option<T>) -> Self {
+        Lent(std::sync::Mutex::new(value))
+    }
+
+    fn take(&self) -> Option<T> {
+        self.0.lock().ok()?.take()
+    }
+}
+
+/// Without the standard library nothing is prepared ahead of time, and this holds nothing.
+#[cfg(not(feature = "std"))]
+struct Lent<T>(core::marker::PhantomData<fn() -> T>);
+
+#[cfg(not(feature = "std"))]
+impl<T> Lent<T> {
+    fn new(_: Option<T>) -> Self {
+        Lent(core::marker::PhantomData)
+    }
+
+    fn take(&self) -> Option<T> {
+        None
+    }
 }
 
 /// `a` and `b` at the same time, where there is a pool.
@@ -1492,10 +1546,9 @@ pub struct Encoder {
     listener: model::State,
     /// Short windows of the last granule that was analysed, and of the one after it.
     windows: Vec<Windows>,
-    /// What `hear` found for the chunk after this one, while this one was decided: the first of its frames,
-    /// counted from the start of the stream, and their number.
+    /// What was found of the chunk after this one, while this one was decided.
     #[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
-    heard: Option<(u64, usize, Vec<Frame>, Vec<Subbands>)>,
+    heard: Option<Heard>,
     /// Workspaces of the model, kept from chunk to chunk.
     #[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
     spaces: Spaces<alloc::boxed::Box<PsyScratch>>,
@@ -2066,22 +2119,26 @@ impl Encoder {
         #[cfg(all(feature = "apple", target_vendor = "apple"))]
         let (psy, pending_fb) = self.listen(first + have, known - have);
         #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
-        let (psy, subbands) = {
+        let (psy, subbands, surges, mut prepped) = {
             let (f0, n) = (first + have, known - have);
             let old = core::mem::take(&mut self.old);
             match self.heard.take() {
-                Some((from, frames, psy, subbands)) => {
+                Some(Heard { from, frames, psy, subbands, surges, prepped }) => {
                     // The model has gone on from there, so nothing else can be right.
                     assert!(from == self.origin + f0 as u64 && frames == n, "heard other frames than the chunk needs");
                     self.old = old; // freed beside the analysis
-                    (psy, subbands)
+                    let surges = if prepped.is_some() { surges } else { self.shared.surges(&mut self.before, &psy) };
+                    (psy, subbands, surges, prepped)
                 }
                 None => {
                     let (listener, windows) = (&mut self.listener, &mut self.windows);
-                    Self::hear(&self.shared, &self.model, &self.input, self.threads, &self.spaces, listener, windows, f0, n, old)
+                    let (psy, subbands) = Self::hear(&self.shared, &self.model, &self.input, self.threads, &self.spaces, listener, windows, f0, n, old);
+                    let surges = self.shared.surges(&mut self.before, &psy);
+                    (psy, subbands, surges, None)
                 }
             }
         };
+        #[cfg(all(feature = "apple", target_vendor = "apple"))]
         let surges = self.shared.surges(&mut self.before, &psy);
         let (shared, lowest) = (&self.shared, self.lowest);
         #[cfg(all(feature = "apple", target_vendor = "apple"))]
@@ -2223,8 +2280,14 @@ impl Encoder {
                 });
                 let abr_steady = self.abr_steady;
                 let is_cbr = matches!(self.mode, Mode::Cbr(_));
+                #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+                let prepped = prepped.take().map(|all| all.into_iter().map(|prep| Lent::new(Some(prep))).collect::<Vec<_>>());
                 let analyze = || {
                     parallel(psy.len(), self.threads, |i| {
+                        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+                        if let Some(prepped) = &prepped {
+                            return shared.analyze_rest(prepped[i].take().expect("a frame is analysed once"), lowest, abr_steady, is_cbr);
+                        }
                         let sb0 = &subbands[2 * i..2 * i + 3];
                         if channels == 2 {
                             shared.analyze(&[sb0, &subbands[n_gr + 2 * i..n_gr + 2 * i + 3]], &psy[i], &surges[i], lowest, abr_steady, is_cbr)
@@ -2251,7 +2314,7 @@ impl Encoder {
         #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
         let ahead_of_time = {
             let next = first + chunk;
-            self.threads > 1 && !last && chunk == self.chunk && known == chunk + self.look && self.input.end() >= CENTRE + 1152 * (next + chunk + self.look - 1) + NEED
+            cfg!(feature = "std") && self.threads > 1 && !last && chunk == self.chunk && known == chunk + self.look && self.input.end() >= CENTRE + 1152 * (next + chunk + self.look - 1) + NEED
         };
         #[cfg(all(feature = "apple", target_vendor = "apple"))]
         let ahead_of_time = false;
@@ -2263,13 +2326,34 @@ impl Encoder {
                 let spaces = core::mem::replace(&mut self.spaces, Spaces::new(0));
                 let (shared, model, threads) = (self.shared.clone(), self.model.clone(), self.threads);
                 let (f0, n) = (first + known, chunk);
-                let (decided, (psy, subbands)) = both(
+                // With a constant bitrate much of the deciding is the work of one thread, and then the start of the
+                // analysis, which does not wait for `lowest`, fits beside it too. Otherwise the threads are busy, and
+                // it is faster to do all of the analysis of a frame in one go.
+                let prepare = matches!(self.mode, Mode::Cbr(_));
+                let mut before = self.before;
+                let (decided, (psy, subbands, surges, prepped)) = both(
                     threads,
                     || self.decide(chunk, known),
-                    || Self::hear(&shared, &model, &input, threads, &spaces, &mut listener, &mut windows, f0, n, Default::default()),
+                    || {
+                        let (psy, subbands) = Self::hear(&shared, &model, &input, threads, &spaces, &mut listener, &mut windows, f0, n, Default::default());
+                        if !prepare {
+                            return (psy, subbands, Vec::new(), None);
+                        }
+                        let surges = shared.surges(&mut before, &psy);
+                        let (n_gr, channels) = (2 * psy.len() + 1, shared.channels);
+                        let prepped = parallel(psy.len(), threads, |i| {
+                            let sb0 = &subbands[2 * i..2 * i + 3];
+                            if channels == 2 {
+                                shared.analyze_prep(&[sb0, &subbands[n_gr + 2 * i..n_gr + 2 * i + 3]], &psy[i], &surges[i])
+                            } else {
+                                shared.analyze_prep(&[sb0], &psy[i], &surges[i])
+                            }
+                        });
+                        (psy, Vec::new(), surges, Some(prepped))
+                    },
                 );
-                self.heard = Some((self.origin + f0 as u64, n, psy, subbands));
-                (self.listener, self.windows, self.input, self.spaces) = (listener, windows, input, spaces);
+                self.heard = Some(Heard { from: self.origin + f0 as u64, frames: n, psy, subbands, surges, prepped });
+                (self.listener, self.windows, self.input, self.spaces, self.before) = (listener, windows, input, spaces, before);
                 decided
             }
             #[cfg(all(feature = "apple", target_vendor = "apple"))]
