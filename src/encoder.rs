@@ -1122,12 +1122,15 @@ fn combinations(tried: &[Level], center: usize, points: &mut Vec<Point>) -> Vec<
     }
     // At most 3^4 new points plus LEVELS originals. The allocator stores
     // its back pointers in bytes.
+    // room for all of them at once: growing step by step was a third of the time here
+    let mut partial: Vec<(usize, f32, [usize; 4])> = Vec::with_capacity(81);
+    let mut next = Vec::with_capacity(81);
     for ms in [false, true] {
         if near.iter().filter(|&&i| tried[i].ms == ms).count() < 2 {
             continue;
         }
-        let mut partial = vec![(0usize, 0.0f32, [0usize; 4])];
-        let mut next = Vec::new();
+        partial.clear();
+        partial.push((0usize, 0.0f32, [0usize; 4]));
         for k in 0..parts {
             next.clear();
             for &i in &near {
@@ -1152,7 +1155,7 @@ fn combinations(tried: &[Level], center: usize, points: &mut Vec<Point>) -> Vec<
             });
             core::mem::swap(&mut partial, &mut next);
         }
-        for (bits, distortion, path) in partial {
+        for &(bits, distortion, path) in &partial {
             let bytes = bits.div_ceil(8);
             if points.iter().any(|p| p.bytes <= bytes && p.distortion <= distortion) {
                 continue;
@@ -2983,7 +2986,8 @@ impl Encoder {
                     lvl
                 } else {
                     let ms = t[p0].ms;
-                    let choice = (0..n).map(|k| core::mem::take(&mut t[path[k]].choice[k])).collect();
+                    // a copy: taking it would also write an empty one in its place, which is as large
+                    let choice = (0..n).map(|k| t[path[k]].choice[k].clone()).collect();
                     Level { ms, point, choice }
                 };
                 if threads > 1 {
