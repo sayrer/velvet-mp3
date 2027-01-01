@@ -980,6 +980,56 @@ fn parallel<T: Send>(n: usize, _threads: usize, f: impl Fn(usize) -> T + Sync) -
     (0..n).map(f).collect()
 }
 
+/// A workspace for each thread of the pool, made at its first use and kept: it stays in the cache of its core.
+#[cfg(feature = "rayon")]
+#[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+struct Spaces<S>(Vec<std::sync::Mutex<Option<S>>>);
+
+#[cfg(not(feature = "rayon"))]
+struct Spaces<S>(core::marker::PhantomData<fn() -> S>);
+
+impl<S> Spaces<S> {
+    #[cfg(feature = "rayon")]
+    fn new(threads: usize) -> Self {
+        Spaces((0..threads).map(|_| std::sync::Mutex::new(None)).collect())
+    }
+
+    #[cfg(not(feature = "rayon"))]
+    fn new(_threads: usize) -> Self {
+        Spaces(core::marker::PhantomData)
+    }
+}
+
+/// `parallel` with a workspace for each item: that of the thread it runs on. `f` must not depend on what an
+/// earlier item left in it.
+#[cfg(feature = "rayon")]
+#[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+fn parallel_with<S: Send, T: Send>(n: usize, threads: usize, spaces: &Spaces<S>, make: impl Fn() -> S + Sync + Send, f: impl Fn(&mut S, usize) -> T + Sync + Send) -> Vec<T> {
+    if threads <= 1 || n <= 1 || rayon::current_thread_index().is_none() {
+        let mut space = make();
+        return (0..n).map(|i| f(&mut space, i)).collect();
+    }
+    parallel(n, threads, |i| {
+        // Nobody else locks the place of this thread; it is taken only if `f` came back here through the pool.
+        let own = rayon::current_thread_index().and_then(|t| spaces.0.get(t)).and_then(|m| m.try_lock().ok());
+        match own {
+            Some(mut space) => f(space.get_or_insert_with(&make), i),
+            None => f(&mut make(), i),
+        }
+    })
+}
+
+/// Without the pool the threads do not last, and each item makes its own.
+#[cfg(not(feature = "rayon"))]
+#[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+fn parallel_with<S, T: Send>(n: usize, threads: usize, _spaces: &Spaces<S>, make: impl Fn() -> S + Sync, f: impl Fn(&mut S, usize) -> T + Sync) -> Vec<T> {
+    if threads <= 1 || n <= 1 {
+        let mut space = make();
+        return (0..n).map(|i| f(&mut space, i)).collect();
+    }
+    parallel(n, threads, |i| f(&mut make(), i))
+}
+
 /// `a` and `b` at the same time, where there is a pool.
 #[cfg(feature = "rayon")]
 #[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
@@ -1442,6 +1492,9 @@ pub struct Encoder {
     listener: model::State,
     /// Short windows of the last granule that was analysed, and of the one after it.
     windows: Vec<Windows>,
+    /// Workspaces of the model, kept from chunk to chunk.
+    #[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+    spaces: Spaces<alloc::boxed::Box<PsyScratch>>,
     convert: Option<Resampler>,
     input: Input,
     /// Samples of the input, after conversion.
@@ -1583,6 +1636,7 @@ impl Encoder {
             model,
             listener: Default::default(),
             windows: Vec::new(),
+            spaces: Spaces::new(threads),
             convert: (sample_rate != input_rate).then(|| Resampler::new(input_rate, sample_rate, channels)),
             input: Input { pcm: vec![vec![0.0; FRONT + LEAD]; channels], start: 0 },
             samples: 0,
@@ -1918,7 +1972,7 @@ impl Encoder {
     /// can run beside it.
     #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
     #[allow(clippy::too_many_arguments)]
-    fn listen(model: &Model, input: &Input, stereo: bool, threads: usize, listener: &mut model::State, windows: &mut Vec<model::Windows>, f: usize, n: usize) -> Vec<Frame> {
+    fn listen(model: &Model, input: &Input, stereo: bool, threads: usize, spaces: &Spaces<alloc::boxed::Box<PsyScratch>>, listener: &mut model::State, windows: &mut Vec<model::Windows>, f: usize, n: usize) -> Vec<Frame> {
         let slice = |ch: usize, g: usize, reach: (usize, usize)| -> &[f32] {
             input.at(ch, CENTRE + 1152 * f + 576 * g - 576 - reach.0, reach.0 + reach.1)
         };
@@ -1959,45 +2013,20 @@ impl Encoder {
             windows.push(short_one(0, need_exact[0], false, &mut scratch));
             windows.push(short_one(1, need_exact[1], false, &mut scratch));
         }
-        if threads <= 1 {
-            let mut scratch = PsyScratch::default();
-            for i in 0..2 * n {
-                windows.push(short_one(i + 2, need_exact[i + 2], attacks[i + 2], &mut scratch));
-            }
-        } else {
-            windows.extend(parallel(2 * n, threads, |i| {
-                let mut scratch = PsyScratch::default();
-                short_one(i + 2, need_exact[i + 2], attacks[i + 2], &mut scratch)
-            }));
-        }
+        // A workspace is 74 kB of zeros to make: they are kept from chunk to chunk, one for each thread.
+        let scratch = || alloc::boxed::Box::new(PsyScratch::default());
+        windows.extend(parallel_with(2 * n, threads, spaces, scratch, |scratch, i| short_one(i + 2, need_exact[i + 2], attacks[i + 2], scratch)));
         let w = &windows;
-        let mut granules = if threads <= 1 {
-            let mut scratch = PsyScratch::default();
-            (0..2 * n)
-                .map(|i| {
-                    model.granule(
-                        slice(0, i + 1, model::LONG_REACH),
-                        stereo.then(|| slice(1, i + 1, model::LONG_REACH)),
-                        [&w[i], &w[i + 1], &w[i + 2]],
-                        blocks[i / 2][i % 2] == Block::Short,
-                        &mut scratch,
-                    )
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-        } else {
-            parallel(2 * n, threads, |i| {
-                let mut scratch = PsyScratch::default();
-                model.granule(
-                    slice(0, i + 1, model::LONG_REACH),
-                    stereo.then(|| slice(1, i + 1, model::LONG_REACH)),
-                    [&w[i], &w[i + 1], &w[i + 2]],
-                    blocks[i / 2][i % 2] == Block::Short,
-                    &mut scratch,
-                )
-            })
-            .into_iter()
-        };
+        let mut granules = parallel_with(2 * n, threads, spaces, scratch, |scratch, i| {
+            model.granule(
+                slice(0, i + 1, model::LONG_REACH),
+                stereo.then(|| slice(1, i + 1, model::LONG_REACH)),
+                [&w[i], &w[i + 1], &w[i + 2]],
+                blocks[i / 2][i % 2] == Block::Short,
+                scratch,
+            )
+        })
+        .into_iter();
         let frames = (0..n)
             .map(|i| {
                 let gr = [granules.next().unwrap(), granules.next().unwrap()];
@@ -2032,13 +2061,13 @@ impl Encoder {
         #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
         let (psy, subbands) = {
             let (shared, model, input, threads) = (&self.shared, &self.model, &self.input, self.threads);
-            let (listener, windows) = (&mut self.listener, &mut self.windows);
+            let (listener, windows, spaces) = (&mut self.listener, &mut self.windows, &self.spaces);
             let (f0, n) = (first + have, known - have);
             let n_gr = if n == 0 { 0 } else { 2 * n + 1 };
             let old = core::mem::take(&mut self.old);
             let (psy, (subbands, ())) = both(
                 threads,
-                || Self::listen(model, input, shared.channels == 2, threads, listener, windows, f0, n),
+                || Self::listen(model, input, shared.channels == 2, threads, spaces, listener, windows, f0, n),
                 || {
                     both(
                         threads,
