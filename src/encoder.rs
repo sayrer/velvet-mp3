@@ -995,6 +995,54 @@ fn parallel<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync + S
     (0..n).into_par_iter().map(f).collect()
 }
 
+/// `parallel` for work on frames that comes back: `home(i)` says whose item `i` is, and the thread of the pool
+/// with that number (modulo their count) does it, if it gets to it before the others are done with theirs and
+/// help. So what a thread made for a frame in one step is in the cache of its core for the next.
+#[cfg(feature = "rayon")]
+fn parallel_near<T: Send>(n: usize, threads: usize, home: impl Fn(usize) -> usize + Sync + Send, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    // Outside of a pool there is nothing to ask for its size: that would start the pool that all of rayon shares.
+    if threads <= 1 || n <= 1 || rayon::current_thread_index().is_none() {
+        return (0..n).map(f).collect();
+    }
+    let pool = rayon::current_num_threads();
+    let mut lists: Vec<Vec<usize>> = (0..pool).map(|_| Vec::with_capacity(2 * n / pool + 1)).collect();
+    for i in 0..n {
+        lists[home(i) % pool].push(i);
+    }
+    let taken: Vec<AtomicUsize> = (0..pool).map(|_| AtomicUsize::new(0)).collect();
+    let done: std::sync::Mutex<Vec<(usize, T)>> = std::sync::Mutex::new(Vec::with_capacity(n));
+    let work = || {
+        let me = rayon::current_thread_index().unwrap_or(0);
+        let mut mine = Vec::new();
+        for k in 0..pool {
+            let list = (me + k) % pool;
+            while let Some(&i) = lists[list].get(taken[list].fetch_add(1, Ordering::Relaxed)) {
+                mine.push((i, f(i)));
+            }
+        }
+        if let Ok(mut done) = done.lock() {
+            done.append(&mut mine);
+        }
+    };
+    rayon::scope(|s| {
+        for _ in 1..pool.min(n) {
+            s.spawn(|_| work());
+        }
+        work();
+    });
+    let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+    assert!(done.len() == n, "an item was lost");
+    done.sort_unstable_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
+/// Without the pool the threads do not last, and no item has a home.
+#[cfg(not(feature = "rayon"))]
+fn parallel_near<T: Send>(n: usize, threads: usize, _home: impl Fn(usize) -> usize + Sync, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    parallel(n, threads, f)
+}
+
 /// The same without the feature `rayon`: threads that are started for each call, which costs more.
 #[cfg(all(feature = "std", not(feature = "rayon")))]
 fn parallel<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
@@ -2315,8 +2363,10 @@ impl Encoder {
                 let is_cbr = matches!(self.mode, Mode::Cbr(_));
                 #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
                 let prepped = prepped.take().map(|all| all.into_iter().map(|prep| Lent::new(Some(prep))).collect::<Vec<_>>());
+                let home = self.home();
+                let have = self.ahead.len();
                 let analyze = || {
-                    parallel(psy.len(), self.threads, |i| {
+                    parallel_near(psy.len(), self.threads, |i| home(have + i), |i| {
                         #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
                         if let Some(prepped) = &prepped {
                             return shared.analyze_rest(prepped[i].take().expect("a frame is analysed once"), lowest, abr_steady, is_cbr);
@@ -2370,6 +2420,7 @@ impl Encoder {
                 // analysis, which does not wait for `lowest`, fits beside it too. Otherwise the threads are busy, and
                 // it is faster to do all of the analysis of a frame in one go.
                 let prepare = matches!(self.mode, Mode::Cbr(_));
+                let home = self.home();
                 let mut before = self.before;
                 let (decided, (psy, subbands, surges, prepped)) = both(
                     threads,
@@ -2381,7 +2432,7 @@ impl Encoder {
                         }
                         let surges = shared.surges(&mut before, &psy);
                         let (n_gr, channels) = (2 * psy.len() + 1, shared.channels);
-                        let prepped = parallel(psy.len(), threads, |i| {
+                        let prepped = parallel_near(psy.len(), threads, |i| home(known + i), |i| {
                             let sb0 = &subbands[2 * i..2 * i + 3];
                             if channels == 2 {
                                 shared.analyze_prep(&[sb0, &subbands[n_gr + 2 * i..n_gr + 2 * i + 3]], &psy[i], &surges[i])
@@ -2460,13 +2511,20 @@ impl Encoder {
         }
     }
 
+    /// Whose frame `f` of the chunk is, for `parallel_near`: a dozen frames in a row go to one thread, and a
+    /// frame keeps its thread from chunk to chunk.
+    fn home(&self) -> impl Fn(usize) -> usize + Sync + Send {
+        let (start, each) = ((self.origin as usize).wrapping_add(self.first), (self.chunk / self.threads.max(1)).max(1));
+        move |f| start.wrapping_add(f) / each
+    }
+
     /// The levels of the frames of a chunk, and their main data.
     fn decide(&mut self, chunk: usize, known: usize) -> (Vec<Level>, Vec<Vec<u8>>) {
         let levels = match self.mode {
             Mode::Cbr(kbps) => self.constant(kbps, chunk, known),
             _ => self.variable(chunk, known),
         };
-        let bodies = parallel(chunk, self.threads, |i| {
+        let bodies = parallel_near(chunk, self.threads, self.home(), |i| {
             let mut w = BitWriter::with_capacity(levels[i].point.bytes + 8);
             self.shared.write(&self.ahead[i], &levels[i], &mut w);
             w.bytes
@@ -2487,8 +2545,9 @@ impl Encoder {
         let (most, price) = (self.room(320, false), shared.prices[0]);
         let (lowest, abr_steady) = (self.lowest, self.abr_steady);
         let (n_gr, channels) = (2 * psy.len() + 1, shared.channels);
+        let home = self.home();
         let frames = || {
-            parallel(have + psy.len(), threads, |f| {
+            parallel_near(have + psy.len(), threads, &home, |f| {
                 let new = (f >= have).then(|| {
                     let i = f - have;
                     let sb = [&subbands[2 * i..2 * i + 3], &subbands[(channels - 1) * n_gr + 2 * i..(channels - 1) * n_gr + 2 * i + 3]];
@@ -2686,6 +2745,8 @@ impl Encoder {
             self.relax(known, level.saturating_sub(2));
             self.average.clone().unwrap()
         };
+        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+        let home = self.home();
         let (shared, ahead, threads) = (&self.shared, &self.ahead, self.threads);
         let code = |price: f32, full: bool| {
             #[cfg(all(feature = "apple", target_vendor = "apple"))]
@@ -2719,7 +2780,7 @@ impl Encoder {
                 levels
             }
             #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
-            parallel(chunk, threads, |i| {
+            parallel_near(chunk, threads, &home, |i| {
                 // the price that was asked for; more only for frames that are too big
                 let short = ahead[i].blocks.iter().filter(|&&b| b == Block::Short).count();
                 let (mut p, mut step) = (price * shared.tables.shape.vbr_short.p_pow(0.5 * short as f32), 1.1);
@@ -2851,13 +2912,15 @@ impl Encoder {
         }
         let placeholder = || Analysis { sets: Vec::new(), blocks: [Block::Long; 2], guess: [Guess::default(); LEVELS], lowest: 0 };
         let taken: Vec<Analysis> = few.iter().map(|&i| core::mem::replace(&mut self.ahead[i], placeholder())).collect();
+        #[cfg(feature = "std")]
+        let home = self.home();
         let (shared, threads) = (&self.shared, self.threads);
         #[cfg(feature = "std")]
         let new = if threads <= 1 || few.len() <= 1 {
             taken.into_iter().map(|a| shared.reanalyze_lowest0(a)).collect::<Vec<_>>()
         } else {
             let items: Vec<_> = taken.into_iter().map(std::sync::Mutex::new).collect();
-            parallel(items.len(), threads, |k| shared.reanalyze_lowest0(core::mem::replace(&mut *items[k].lock().unwrap(), placeholder())))
+            parallel_near(items.len(), threads, |k| home(few[k]), |k| shared.reanalyze_lowest0(core::mem::replace(&mut *items[k].lock().unwrap(), placeholder())))
         };
         #[cfg(not(feature = "std"))]
         let new: Vec<Analysis> = {
@@ -2873,6 +2936,7 @@ impl Encoder {
     fn constant(&mut self, kbps: u32, chunk: usize, known: usize) -> Vec<Level> {
         let (first, threads, reservoir) = (self.first, self.threads, self.reservoir(kbps));
         let capacity: Vec<usize> = (first..first + known).map(|f| self.room(kbps, self.padding(f))).collect();
+        let home = self.home();
         let shared = &self.shared;
         // `near`: consider only levels close to this one, and the last.
         // Prune dominated points (never pruning the emergency exit LEVELS - 1) for exact faster DP.
@@ -2923,7 +2987,7 @@ impl Encoder {
                     } else {
                         let items: Vec<Analysis> = taken.iter_mut().map(|a| a.take().unwrap()).collect();
                         let mutex_items: Vec<_> = items.into_iter().map(std::sync::Mutex::new).collect();
-                        parallel(mutex_items.len(), threads, |k| {
+                        parallel_near(mutex_items.len(), threads, |k| home(few[k]), |k| {
                             let a = core::mem::replace(&mut *mutex_items[k].lock().unwrap(), placeholder());
                             shared.reanalyze_lowest0(a)
                         })
@@ -2972,7 +3036,7 @@ impl Encoder {
                 shared.levels_batch(&batch, true, threads)
             };
             #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
-            let levels = parallel(new.len(), threads, |k| shared.level(&self.ahead[new[k]], shared.prices[want[new[k]]], true));
+            let levels = parallel_near(new.len(), threads, |k| home(new[k]), |k| shared.level(&self.ahead[new[k]], shared.prices[want[new[k]]], true));
             let mut miss = 0.0;
             for (&i, l) in new.iter().zip(levels) {
                 // correct what is expected of the other levels
@@ -3176,6 +3240,35 @@ mod tests {
         assert!(parallel(0, 4, |i| i).is_empty());
         let panic = std::panic::catch_unwind(|| parallel(50, 4, |i| assert!(i != 31, "frame {i}"))).unwrap_err();
         assert_eq!(panic.downcast_ref::<std::string::String>().map(|s| &s[..]), Some("frame 31"));
+    }
+
+    #[test]
+    fn frames_with_a_home_come_back_in_order_each_once() {
+        extern crate std;
+        use super::parallel_near;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        // outside of a pool, and without the feature, it is `parallel`
+        assert!(parallel_near(100, 4, |i| i / 7, |i| i * i).into_iter().eq((0..100).map(|i| i * i)));
+        #[cfg(feature = "rayon")]
+        for threads in [2, 3, 8] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| {
+                // all at one thread, one each, in rows, and homes beyond the number of threads
+                for home in [|_: usize| 0, |i: usize| i, |i: usize| i / 12, |i: usize| usize::MAX - i] {
+                    for n in [0, 1, 2, threads, 50, 1000] {
+                        let calls = AtomicUsize::new(0);
+                        let out = parallel_near(n, threads, home, |i| {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            i * i
+                        });
+                        assert!(out.into_iter().eq((0..n).map(|i| i * i)), "{threads} threads, {n} items");
+                        assert_eq!(calls.load(Ordering::Relaxed), n);
+                    }
+                }
+                let panic = std::panic::catch_unwind(|| parallel_near(50, threads, |i| i / 5, |i| assert!(i != 31, "frame {i}"))).unwrap_err();
+                assert_eq!(panic.downcast_ref::<std::string::String>().map(|s| &s[..]), Some("frame 31"));
+            });
+        }
     }
 
     #[test]
