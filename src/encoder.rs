@@ -2635,8 +2635,11 @@ impl Encoder {
             }
         };
         let room = self.room(kbps, pad);
-        let bits: Vec<usize> = l.choice.iter().map(|c| c.bits).collect();
-        let keep = safe_parts(&bits, (held + room) * 8 - bits.iter().sum::<usize>());
+        // no memory from the system for what is four numbers and 36 bytes: this is the work of one thread
+        let mut bits = [0usize; 4];
+        bits.iter_mut().zip(&l.choice).for_each(|(b, c)| *b = c.bits);
+        let bits = &bits[..l.choice.len()];
+        let keep = safe_parts(bits, (held + room) * 8 - bits.iter().sum::<usize>());
         if keep < bits.len() {
             for (c, g) in l.choice.iter_mut().zip(&self.ahead[i].sets[l.ms as usize]).skip(keep) {
                 *c = g.nothing();
@@ -2646,7 +2649,7 @@ impl Encoder {
             *body = w.bytes;
         }
         let blocks = self.ahead[i].blocks;
-        let mut w = BitWriter::default();
+        let mut w = BitWriter::with_capacity(4 + side);
         w.put(0xfffb, 16);
         w.put(KBPS.iter().position(|&k| k == kbps).unwrap() as u32 + 1, 4);
         w.put(self.rate as u32, 2);
