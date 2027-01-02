@@ -6,17 +6,42 @@ macro_rules! params {
         #[derive(Clone, Debug)]
         pub struct $struct { $($(#[$doc])* pub $name: f32,)* }
 
-        impl Default for $struct {
-            fn default() -> Self {
-                #[allow(unused_mut)]
-                let mut p = $struct { $($name: $value,)* };
-                #[cfg(feature = "tune")]
+        impl $struct {
+            /// The values for MPEG-1.
+            fn mpeg1() -> Self {
+                $struct { $($name: $value,)* }
+            }
+
+            #[cfg(not(feature = "tune"))]
+            fn tuned(self) -> Self {
+                self
+            }
+
+            #[cfg(feature = "tune")]
+            fn tuned(mut self) -> Self {
                 for item in std::env::var($variable).unwrap_or_default().split(',').filter(|i| !i.is_empty()) {
                     let (name, value) = item.split_once('=').expect("name=value");
                     let value = value.parse().expect("number");
-                    match name { $(stringify!($name) => p.$name = value,)* _ => panic!("{}: {name}", $variable) }
+                    match name { $(stringify!($name) => self.$name = value,)* _ => panic!("{}: {name}", $variable) }
                 }
-                p
+                self
+            }
+
+            /// The values for an index of a sample rate: 0 to 2 are MPEG-1, 3 to 5 MPEG-2, 6 to 8 MPEG-2.5.
+            pub fn for_rate(rate: usize) -> Self {
+                let mut p = Self::mpeg1();
+                match rate / 3 {
+                    0 => {}
+                    1 => p.set_mpeg2(),
+                    _ => p.set_mpeg25(),
+                }
+                p.tuned()
+            }
+        }
+
+        impl Default for $struct {
+            fn default() -> Self {
+                Self::for_rate(0)
             }
         }
     };
@@ -193,6 +218,179 @@ params! {
     /// Evenness of a band, (sum of magnitudes)^2 / (lines * energy), from which it counts as diffuse: 1 / lines for
     /// a single peak, 0.64 for noise.
     lift_even = 0.35;
+    /// MPEG-2 and MPEG-2.5: cutoff as a part of half the sample rate, at one bit per line, and what a doubling adds.
+    cut = 2.0;
+    cut_slope = 0.0;
+    /// Bits per line in stereo that are worth one in mono.
+    cut_stereo = 1.4;
+}
+
+impl Params {
+    fn set_mpeg2(&mut self) {
+        self.long_window = 1516.0;
+        self.tone_offset = 16.3;
+        self.tone_slope = -0.429;
+        self.noise_offset = 2.2;
+        self.flat_lo = 2.99;
+        self.flat_hi = 21.89;
+        self.flat_width = 0.28;
+        self.spread_up = 26.4;
+        self.spread_down = 25.6;
+        self.add_exp = 0.758;
+        self.spread_norm = 1.159;
+        self.pre_strength = 0.407;
+        self.pre_limit = 16.6;
+        self.post_decay = 7.32;
+        self.short_post = 7.22;
+        self.short_pre = 12.1;
+        self.short_strength = 0.374;
+        self.band_exp = -0.64;
+        self.attack_rise = 13.51;
+        self.attack_floor = -61.2;
+        self.pulse = 7.66;
+        self.attack_shift = 167.0;
+        self.bmld = 4.0;
+        self.bmld_end = 13.58;
+        self.ms_cap = 2.44;
+        self.side_cap = 0.45;
+        self.side_trim_lo = 1.3;
+        self.side_trim_hi = 2.77;
+        self.smr_exp = 0.996;
+        self.smr_pivot = 13.36;
+        self.quiet_level = -7.8;
+        self.quiet_slope = 0.12;
+        self.trim0 = -10.73;
+        self.trim1 = -8.47;
+        self.trim2 = -6.05;
+        self.trim3 = -5.64;
+        self.trim4 = -5.24;
+        self.trim5 = -4.51;
+        self.trim6 = -2.96;
+        self.trim7 = -1.32;
+        self.trim8 = -0.8;
+        self.rise_low = 0.08;
+        self.smr_low = 0.0;
+        self.side_low = 2.11;
+        self.bass_low = -2.1;
+        self.treble_low = 0.03;
+    }
+    fn set_mpeg25(&mut self) {
+        self.long_window = 1556.0;
+        self.tone_offset = 14.61;
+        self.tone_slope = -0.45;
+        self.noise_offset = 4.55;
+        self.flat_lo = 2.79;
+        self.flat_hi = 23.51;
+        self.flat_width = 0.249;
+        self.spread_up = 24.0;
+        self.spread_down = 20.4;
+        self.add_exp = 0.756;
+        self.spread_norm = 1.13;
+        self.pre_strength = 0.437;
+        self.pre_limit = 17.8;
+        self.post_decay = 9.95;
+        self.short_post = 7.79;
+        self.short_pre = 10.0;
+        self.short_strength = 0.389;
+        self.band_exp = -0.59;
+        self.attack_rise = 13.35;
+        self.attack_floor = -62.5;
+        self.pulse = 5.76;
+        self.attack_shift = 186.0;
+        self.bmld = 3.88;
+        self.bmld_end = 13.18;
+        self.ms_cap = 1.66;
+        self.side_cap = -0.05;
+        self.side_trim_lo = 1.85;
+        self.side_trim_hi = 2.52;
+        self.smr_exp = 0.968;
+        self.smr_pivot = 14.61;
+        self.quiet_level = -4.6;
+        self.quiet_slope = 0.08;
+        self.trim0 = -10.61;
+        self.trim1 = -8.36;
+        self.trim2 = -6.03;
+        self.trim3 = -5.46;
+        self.trim4 = -4.59;
+        self.trim5 = -4.46;
+        self.trim6 = -2.58;
+        self.trim7 = -1.35;
+        self.trim8 = -1.24;
+        self.rise_low = -0.03;
+        self.smr_low = -0.025;
+        self.side_low = 1.75;
+        self.bass_low = -2.35;
+        self.treble_low = 0.26;
+    }
+}
+
+impl Shape {
+    fn set_mpeg2(&mut self) {
+        self.loss = 2.43;
+        self.scarce = 0.918;
+        self.width = 0.391;
+        self.power = 0.786;
+        self.gate = 0.639;
+        self.hush = 1.25;
+        self.round = 0.4049;
+        self.up = 0.3871;
+        self.surge = 0.136;
+        self.span = 16.2;
+        self.power_low = 0.216;
+        self.width_low = 0.338;
+        self.hush_low = 1.25;
+        self.plenty = -0.236;
+        self.power_high = 0.109;
+        self.width_high = -0.018;
+        self.loss_tilt = 0.28;
+        self.loss_side = -2.04;
+        self.brief = 0.416;
+        self.surge_short = 0.253;
+        self.power_tilt = 0.154;
+        self.mix = -0.069;
+        self.fade = 0.0472;
+        self.loss_fade = -0.0267;
+        self.lift = 1.276;
+        self.lift_least = 0.283;
+        self.lift_from = 2479.0;
+        self.lift_even = 0.271;
+        self.cut = 0.916;
+        self.cut_slope = 0.6;
+        self.cut_stereo = 1.639;
+    }
+    fn set_mpeg25(&mut self) {
+        self.loss = 2.72;
+        self.scarce = 0.825;
+        self.width = 0.574;
+        self.power = 0.807;
+        self.gate = 0.729;
+        self.hush = 4.38;
+        self.round = 0.3666;
+        self.up = 0.3807;
+        self.surge = 0.129;
+        self.span = 14.8;
+        self.power_low = 0.195;
+        self.width_low = 0.345;
+        self.hush_low = 0.95;
+        self.plenty = -0.063;
+        self.power_high = 0.144;
+        self.width_high = 0.044;
+        self.loss_tilt = 0.55;
+        self.loss_side = -2.16;
+        self.brief = 0.311;
+        self.surge_short = 0.051;
+        self.power_tilt = 0.12;
+        self.mix = -0.071;
+        self.fade = 0.0434;
+        self.loss_fade = -0.02;
+        self.lift = 1.109;
+        self.lift_least = 0.289;
+        self.lift_from = 2004.0;
+        self.lift_even = 0.242;
+        self.cut = 0.962;
+        self.cut_slope = 0.59;
+        self.cut_stereo = 1.846;
+    }
 }
 
 impl Params {

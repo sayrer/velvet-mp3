@@ -523,8 +523,13 @@ fn lower(a: &mut [u16; 16], b: &[u16; 16]) {
     }
 }
 
-/// Edges of the regions where they are fixed.
-const FIXED: [usize; 3] = [0, 36, 576];
+/// Normal long blocks signal region boundaries. Switched blocks use an
+/// implicit split which depends on both the block type and sample rate.
+#[derive(Clone, Copy)]
+pub enum Regions {
+    Long(&'static [usize; 23]),
+    Fixed(usize),
+}
 /// More bits than any quads take: these do not fit.
 const NEVER: u16 = 0x8000;
 /// More bits than any granule takes.
@@ -533,13 +538,13 @@ const ZERO: [u16; 16] = [0; 16];
 /// The lane of each table in `Packed::small`.
 const LANE: [u8; 32] = [0, 0, 1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 12, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14];
 
-/// The cheapest way to code `ix`. `edges`: long band edges if regions are free, or None if fixed at line 36.
+/// The cheapest way to code `ix`. `edges`: long band edges or a fixed split.
 ///
 /// Values of 0 and 1 may be pairs as well, so the quads may start at any even line from the last value above 1 to behind the
 /// last that is not zero. All these starts are compared, together with the regions and tables. Only the last region depends
 /// on the start, and for each table the cheapest start within a range of bands is known after one pass over the values. So
 /// the search of the regions is hardly longer than for one start.
-pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Coding {
+pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Regions) -> Coding {
     let (end, first) = extent(ix);
     if first == end {
         return plan_at(packed, ix, edges, end, end).unwrap();
@@ -570,9 +575,13 @@ pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Co
         quad_min[k] = q0.min(q1);
     }
 
+    let fixed;
     let (e, most_first): (&[usize], usize) = match edges {
-        Some(e) => (&e[..], 16),
-        None => (&FIXED[..], 1),
+        Regions::Long(e) => (&e[..], 16),
+        Regions::Fixed(cut) => {
+            fixed = [0, cut, 576];
+            (&fixed[..], 1)
+        }
     };
     let all = e.len() - 1;
     // The bands below the first start, the last of them up to it. Running totals of the lanes of `Packed::w` (a granule stays
@@ -907,12 +916,12 @@ pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Co
 
 /// The quads start right behind the last value above 1.
 #[cfg(test)]
-fn plan_first(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Coding {
+fn plan_first(packed: &Packed, ix: &[u16; 576], edges: Regions) -> Coding {
     plan_first_tail(packed, ix, edges).0
 }
 
 /// Like `plan`, skipping the full quad-start search when the 0/1 tail is short (`<= 24` lines).
-pub fn plan_fast(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Coding {
+pub fn plan_fast(packed: &Packed, ix: &[u16; 576], edges: Regions) -> Coding {
     let (end, first) = extent(ix);
     if end - first <= 24 {
         if let Some(c) = plan_at(packed, ix, edges, first, end) {
@@ -923,7 +932,7 @@ pub fn plan_fast(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) 
 }
 
 /// Like `plan_first`, also returning the length `end - last_big` of the 0/1 tail.
-pub fn plan_first_tail(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> (Coding, usize) {
+pub fn plan_first_tail(packed: &Packed, ix: &[u16; 576], edges: Regions) -> (Coding, usize) {
     let (end, last_big) = extent(ix);
     let c = plan_at(packed, ix, edges, last_big, end).or_else(|| plan_at(packed, ix, edges, last_big + 2, end)).unwrap();
     (c, end - last_big)
@@ -931,7 +940,7 @@ pub fn plan_first_tail(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 
 
 /// Every legal start of the quads is tried; the first of the cheapest wins. Slow: the reference for `plan`.
 #[cfg(test)]
-fn plan_every(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Coding {
+fn plan_every(packed: &Packed, ix: &[u16; 576], edges: Regions) -> Coding {
     let (end, last_big) = extent(ix);
     let mut best: Option<Coding> = None;
     for big in (last_big..=end).step_by(2) {
@@ -946,7 +955,7 @@ fn plan_every(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> 
 
 /// The cheapest regions and tables for pairs up to line `big` and quads from there to `end`. None if the quads do not fit.
 #[inline(never)]
-fn plan_at(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>, big: usize, end: usize) -> Option<Coding> {
+fn plan_at(packed: &Packed, ix: &[u16; 576], edges: Regions, big: usize, end: usize) -> Option<Coding> {
     let quads = (end - big).div_ceil(4);
     if big + 4 * quads > 576 {
         return None;
@@ -957,13 +966,16 @@ fn plan_at(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>, big: u
     if big == 0 {
         return Some(c);
     }
-    let Some(edges) = edges else {
-        let cut = big.min(36);
-        let (t0, n0) = packed.best_table(&ix[..cut]);
-        let (t1, n1) = packed.best_table(&ix[cut..big]);
-        c.table = [t0, t1, 0];
-        c.bits += n0 + n1;
-        return Some(c);
+    let edges = match edges {
+        Regions::Long(e) => e,
+        Regions::Fixed(split) => {
+            let cut = big.min(split);
+            let (t0, n0) = packed.best_table(&ix[..cut]);
+            let (t1, n1) = packed.best_table(&ix[cut..big]);
+            c.table = [t0, t1, 0];
+            c.bits += n0 + n1;
+            return Some(c);
+        }
     };
     // Cost of every table for every band, then try all pairs of boundaries.
     let bands = edges.iter().position(|&e| e >= big).unwrap();
@@ -1040,14 +1052,14 @@ fn plan_at(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>, big: u
 }
 
 /// Write the values. `neg[i]` is `1` if `x[i]` has its sign bit set, `0` otherwise. `edges` as for `plan`.
-pub fn write(w: &mut BitWriter, neg: &[u8; 576], ix: &[u16], c: &Coding, edges: Option<&[usize; 23]>) {
+pub fn write(w: &mut BitWriter, neg: &[u8; 576], ix: &[u16], c: &Coding, edges: Regions) {
     let big = c.big_values * 2;
     let cuts = match edges {
-        Some(e) => {
+        Regions::Long(e) => {
             let a = c.region0 as usize + 1;
             [e[a].min(big), e[(a + c.region1 as usize + 1).min(22)].min(big), big]
         }
-        None => [36.min(big), big, big],
+        Regions::Fixed(cut) => [cut.min(big), big, big],
     };
     let (mut acc, mut nbits) = w.state();
     // Real MP3 granules fit in <= 512 bytes (MAX_BITS = 4095); flush check only fires in synthetic unit tests.
@@ -1191,7 +1203,7 @@ mod tests {
     }
 
     /// Reads what `write` wrote, from the fields that the side information carries.
-    fn read(bytes: &[u8], c: &Coding, edges: Option<&[usize; 23]>) -> ([i32; 576], usize) {
+    fn read(bytes: &[u8], c: &Coding, edges: Regions) -> ([i32; 576], usize) {
         let mut at = 0;
         let mut bit = || {
             at += 1;
@@ -1200,8 +1212,8 @@ mod tests {
         let mut out = [0i32; 576];
         let big = c.big_values * 2;
         let cuts = match edges {
-            Some(e) => [e[c.region0 as usize + 1], e[(c.region0 as usize + c.region1 as usize + 2).min(22)]],
-            None => [36, 576],
+            Regions::Long(e) => [e[c.region0 as usize + 1], e[(c.region0 as usize + c.region1 as usize + 2).min(22)]],
+            Regions::Fixed(cut) => [cut, 576],
         };
         let signed = |v: usize, bit: &mut dyn FnMut() -> u32| if v > 0 && bit() == 1 { -(v as i32) } else { v as i32 };
         for i in (0..big).step_by(2) {
@@ -1253,7 +1265,7 @@ mod tests {
         let (mut gained, mut bits) = (0, [0usize; 2]);
         for case in 0..env("CASES", if cfg!(debug_assertions) { 3000 } else { 60_000 }) {
             let ix = values(r);
-            let edges = [Some(&SFB_LONG[0]), Some(&SFB_LONG[1]), Some(&SFB_LONG[2]), None][case % 4];
+            let edges = [Regions::Long(&SFB_LONG[0]), Regions::Long(&SFB_LONG[1]), Regions::Long(&SFB_LONG[2]), Regions::Fixed(36), Regions::Fixed(54), Regions::Fixed(72), Regions::Fixed(108)][case % 7];
             let (c, every, before) = (plan(&packed, &ix, edges), plan_every(&packed, &ix, edges), plan_first(&packed, &ix, edges));
             assert_eq!(c.bits, every.bits, "case {case}: {c:?}, {every:?}");
             assert!(c.bits <= before.bits);

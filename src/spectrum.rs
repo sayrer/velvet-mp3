@@ -65,7 +65,8 @@ pub struct Analyzer {
 impl Analyzer {
     /// `lines`: number of MDCT lines that span the band from 0 to half the sample rate.
     pub fn new(n: usize, window_len: usize, width: f32, rate: f32, sfb: &[usize], lines: usize, p: &Params) -> Self {
-        let window_len = window_len.min(n);
+        // the FFT of one channel takes samples in pairs, so the window must start at an even one
+        let window_len = window_len.min(n) & !3;
         // Hann, scaled so that a full-scale sine has the same energy whatever the length,
         // pre-scaled by 32768.0 (exact power of 2) so unit-scale PCM needs no copy/multiply.
         let start = (n - window_len) / 2;

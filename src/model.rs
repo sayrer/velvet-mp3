@@ -87,7 +87,7 @@ fn sensitivity(f: f32) -> f32 {
 impl Model {
     /// `rate`: index of the sample rate; `kbps`: bitrate of all channels.
     pub fn new(rate: usize, hz: f32, channels: usize, kbps: f32, abr: bool) -> Self {
-        let p = Params::default();
+        let p = Params::for_rate(rate);
         // bits per sample, against those of 128 kbps in stereo at 44.1 kHz
         let p = p.at((kbps * 1000.0 / (channels as f32 * hz * 1.45)).p_log2());
         let long = Analyzer::new(LONG, p.long_window as usize, 0.33, hz, &SFB_LONG[rate], 576, &p);

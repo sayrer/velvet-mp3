@@ -12,9 +12,10 @@ import Foundation
 /// `VelvetFileWriter` does all that for a file. An encoder may move between threads, but only one may use it at a time.
 public final class VelvetEncoder {
     public enum Mode: Equatable, Sendable {
-        /// 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256 or 320 kbps.
+        /// MPEG-1 accepts 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256 or 320 kbps.
+        /// MPEG-2 and 2.5 accept 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144 or 160 kbps.
         case constant(kbps: Int)
-        /// Any average from 32 to 320 kbps.
+        /// Any average from 32 to 320 kbps for MPEG-1 or 8 to 160 kbps for MPEG-2 and 2.5.
         case average(kbps: Int)
         /// 0 is the best, below 10 the smallest. The sizes are close to those of LAME's `-V`.
         case quality(Float)
@@ -56,8 +57,8 @@ public final class VelvetEncoder {
     ///   - channels: 1 or 2.
     ///   - threads: 0 for one per processor core. The output is the same for any number.
     ///   - live: Delay the output by about one second instead of six, at a small loss in quality.
-    ///   - outputRate: 32000, 44100 or 48000. Nil keeps that of the input where possible; only
-    ///     VBR of low quality goes down to 32000.
+    ///   - outputRate: MPEG-1 (32000, 44100, 48000), MPEG-2 (16000, 22050, 24000) or MPEG-2.5
+    ///     (8000, 11025, 12000). Nil uses MPEG-1 when the requested bitrate allows it.
     public init(sampleRate: Int, channels: Int, mode: Mode = .quality(2), threads: Int = 0, live: Bool = false, outputRate: Int? = nil) throws {
         var c = velvet_defaults(UInt32(clamping: sampleRate), UInt32(clamping: channels))
         switch mode {

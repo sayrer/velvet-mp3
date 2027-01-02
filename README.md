@@ -43,6 +43,8 @@ To build it yourself you need only [Rust](https://rustup.rs) 1.82 or later: `car
 velvetmp3 in.wav                   # in.mp3 with VBR quality 2, about 175 kbps for music in stereo
 velvetmp3 -V 0 in.wav out.mp3      # best VBR quality, about 230 kbps
 velvetmp3 -b 128 in.wav out.mp3    # constant bitrate
+velvetmp3 -m -r 24000 -b 32 talk.wav speech.mp3   # MPEG-2 mono
+velvetmp3 -m -r 8000 -b 8 talk.wav small.mp3      # MPEG-2.5 mono
 velvetmp3 -b 64 -m --title "Episode 1" --cover art.jpg --chapters chapters.txt talk.wav
 velvetmp3 -a 160 in.flac out.mp3   # average bitrate; reads WAV, AIFF and FLAC
 velvetmp3 -V 4 -o mp3s *.flac      # many files at once
@@ -50,6 +52,21 @@ ffmpeg -i in.m4a -f wav - | velvetmp3 - out.mp3
 ```
 
 `velvetmp3 --help` lists the options.
+
+### MP3 output formats
+
+Choose the sample rate with `-r` in Hz. Velvet selects the corresponding Layer III version and resamples the input when needed.
+All nine rates support mono and stereo, constant bitrate (`-b`), average bitrate (`-a`) and variable bitrate (`-V`).
+
+| Version | Output rates (Hz) | CBR settings (kbps) | ABR range (kbps) |
+|---|---|---|---|
+| MPEG-1 | 32000, 44100, 48000 | 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320 | 32–320 |
+| MPEG-2 | 16000, 22050, 24000 | 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160 | 8–160 |
+| MPEG-2.5 | 8000, 11025, 12000 | Same as MPEG-2 | 8–160 |
+
+Automatic selection keeps the existing MPEG-1 behavior, including for low-rate input, unless you request CBR at 8, 16, 24 or 144 kbps or ABR below 32 kbps. Below 16 kbps it chooses 8 kHz. Set `-r` explicitly to choose a particular rate. In Rust and C use `output_rate`, in Swift and JavaScript use `outputRate`. The browser encoder has an **Output rate** menu.
+
+For speech at very low bitrates, try mono and a lower sample rate. At 8 kbps and 24 kHz, stereo frame headers and side information leave just three bytes per frame for audio. Some players have limited MPEG-2.5 support. Lower rates have their own [results](#lower-sample-rates); the other quality and speed results cover MPEG-1.
 
 ## Rust
 
@@ -127,17 +144,17 @@ To embed the encoder, import `load` from [`web/velvetmp3.js`](web/velvetmp3.js) 
 
 - Velvet scores above LAME at every tested CBR bitrate in the [listener model](#listener-model-results)
   when both keep the input sample rate. A blind test with one listener found a bug that the model missed.
-- CBR, ABR and VBR; 32, 44.1 and 48 kHz; mono and stereo. The input may have any usual sample rate.
+- All [indexed Layer III rates](#mp3-output-formats) from 8 to 48 kHz. Input rates from 8 to 192 kHz.
 - Gapless playback, exact seeking, ID3 tags with cover and chapters.
 - Uses all processor cores. The output is the same on every platform and for any number of threads.
 - Safe Rust without dependencies; `unsafe` only at the C boundary.
 - For Rust, C, Swift, browsers, and the command line.
 
-Not made for: MPEG-2 and 2.5 (output below 32 kHz), 32-bit processors, being a drop-in replacement for the interface of LAME.
+The encoder targets 64-bit processors and has its own API.
 
 ### Choices it makes for you
 
-- CBR and ABR keep a sample rate of 32, 44.1 or 48 kHz at every bitrate, and treble up to 14 kHz at 32 kbps in stereo, 18.5 at 64 and
+- In MPEG-1, CBR and ABR keep a sample rate of 32, 44.1 or 48 kHz, and treble up to 14 kHz at 32 kbps in stereo, 18.5 at 64 and
   20 at 96. Below about 80 kbps, `-r 32000` trades treble for fewer artifacts. VBR of low quality does that by itself.
 - Input beyond full scale is clipped.
 - The encoder name in the file is `LAME/VMP3`. No code or derivative of LAME is actually involved in Velvet MP3, but many decoders only 
@@ -229,7 +246,7 @@ on which Velvet MP3 is ahead.
 | 80 | +18.9 | 78 of 78 | | 256 | +11.0 | 78 of 78 |
 | 96 | +15.7 | 77 of 77 | | 320 | +11.9 | 77 of 77 |
 
-LAME had to keep the sample rate of the input here. When it may go down to 24 kHz, where Velvet MP3 cannot follow, the lead
+LAME had to keep the sample rate of the input here. In an earlier test that let LAME go down to 24 kHz while keeping Velvet at MPEG-1 rates, the lead
 shrinks to 1.8 points at 32 kbps (44 of 78 clips) and 9.4 at 40 kbps.
 
 VBR, with Velvet's quality set so that all files together are as large as LAME's: against `-V 0` +7.7 (90 of 91 clips),
@@ -253,6 +270,31 @@ as it finds its own values again. With a cut between the generations, which prev
 These are predictions, not ears, and they can miss short moments: a voice made of rapid pulses had the highest score and
 sounded worst, until a listener said so. From 192 kbps up nearly everything is hard to tell from the original anyway. The clips on which
 LAME or Helix wins are mostly fast, dense attacks (castanets, hi-hats).
+
+### Lower sample rates
+
+For MPEG-2 and MPEG-2.5 the same kind of test used 21 to 24 unseen clips per setting, already at the output rate. Each of the 71
+settings has its own opponent: the best on average of LAME 4.1 and 3.100 at three `-q` levels each. CDPAM was left out of the blend.
+The table shows points above LAME by bitrate, and the clips on which Velvet MP3 is ahead.
+
+| Hz | | kbps: points | clips |
+|---:|---|---|---:|
+| 24000 | mono | 8: +1.5, 16: +6.1, 24: +16.6, 32: +20.6, 40: +10.6, 48: +8.3, 64: +10.0, 96: +14.9 | 190 of 192 |
+| 24000 | stereo | 8: +1.1, 16: +4.9, 24: +11.2, 32: +22.1, 48: +26.4, 64: +12.2, 80: +12.6, 96: +13.3, 128: +17.0, 160: +18.7 | 224 of 231 |
+| 22050 | mono | 8: +2.9, 16: +7.1, 24: +16.5, 32: +18.9, 48: +11.6, 64: +15.8 | 144 of 144 |
+| 22050 | stereo | 8: +1.8, 16: +6.2, 24: +14.9, 32: +21.9, 48: +24.0, 64: +12.2, 96: +19.3 | 156 of 159 |
+| 16000 | mono | 8: +2.9, 16: +16.7, 24: +20.7, 32: +11.0, 48: +13.0, 64: +19.1 | 143 of 144 |
+| 16000 | stereo | 8: +1.6, 16: +11.4, 24: +23.2, 32: +25.4, 48: +12.2, 64: +14.9, 96: +21.0 | 158 of 162 |
+| 12000 | mono | 8: +3.5, 16: +14.7, 24: +14.4, 32: +14.9 | 96 of 96 |
+| 12000 | stereo | 8: +2.4, 16: +17.5, 24: +24.8, 32: +17.2, 48: +18.7 | 109 of 114 |
+| 11025 | mono | 8: +3.9, 16: +14.6, 24: +13.7, 32: +14.8 | 96 of 96 |
+| 11025 | stereo | 8: +3.1, 16: +21.8, 24: +26.4, 32: +14.1, 48: +17.4 | 113 of 117 |
+| 8000 | mono | 8: +12.0, 16: +12.4, 24: +15.4, 32: +17.7 | 95 of 96 |
+| 8000 | stereo | 8: +7.0, 16: +19.8, 24: +15.6, 32: +18.6, 48: +21.6 | 116 of 117 |
+
+On speech, PESQ agrees. ViSQOL agrees too, except that it puts both about level at 8 kbps in most modes, and at 16 kbps at 22.05 and 24 kHz.
+Everything sounds poor there: choose 8 kHz instead, as Velvet does by itself at 8 kbps.
+On tuning clips, VBR was ahead of LAME at the same size in all seven combinations of rate and channels tested.
 
 ## Speed
 

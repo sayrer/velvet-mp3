@@ -305,10 +305,10 @@ fn mistakes_have_clear_messages() {
     assert_eq!(code, 1);
     assert!(said.contains("-o FOLDER needs files"), "{said}");
     assert!(!f.path("folder").exists());
-    for kbps in ["31", "321", "0"] {
+    for kbps in ["7", "321", "0"] {
         let (code, _, said) = f.run(&["-a", kbps, "x.wav"]);
         assert_eq!(code, 1);
-        assert!(said.contains("32 to 320") && !said.contains("112"), "{said}");
+        assert!(said.contains("8 to 320") && !said.contains("112"), "{said}");
     }
     assert_eq!(f.names(), ["x.wav"]);
     assert_eq!(f.run(&["-a", "33", "x.wav"]).0, 0);

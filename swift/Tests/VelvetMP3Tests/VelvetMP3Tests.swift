@@ -7,6 +7,34 @@ final class VelvetMP3Tests: XCTestCase {
         (0..<frames * channels).map { i in 0.4 * sin(Float(i / channels) * (0.05 + 0.03 * Float(i % channels))) }
     }
 
+    func testLowSampleRates() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for rate in [8000, 11025, 12000, 16000, 22050, 24000] {
+            let encoder = try VelvetEncoder(sampleRate: 44100, channels: 1, mode: .constant(kbps: 24), outputRate: rate)
+            XCTAssertEqual(encoder.outputRate, rate)
+            let file = folder.appendingPathComponent("\(rate).mp3")
+            let writer = try VelvetFileWriter(url: file, encoder: encoder)
+            try writer.write(interleaved: tone(44100, channels: 1))
+            try writer.close()
+            let back = try AVAudioFile(forReading: file)
+            XCTAssertEqual(back.processingFormat.sampleRate, Double(rate))
+            XCTAssertEqual(Int(back.length), rate)
+            let out = AVAudioPCMBuffer(pcmFormat: back.processingFormat, frameCapacity: AVAudioFrameCount(rate))!
+            try back.read(into: out)
+            XCTAssertEqual(Int(out.frameLength), rate)
+            var error: Float = 0
+            for i in 1000..<(Int(out.frameLength) - 1000) {
+                let expected = 0.4 * sin(Float(i) * 0.05 * 44100 / Float(rate))
+                let diff = out.floatChannelData![0][i] - expected
+                error += diff * diff
+            }
+            XCTAssertLessThan(error / Float(rate - 2000), 0.001)
+        }
+        XCTAssertThrowsError(try VelvetEncoder(sampleRate: 44100, channels: 2, mode: .constant(kbps: 192), outputRate: 24000))
+    }
+
     func testFileKeepsItsLengthInCoreAudio() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
