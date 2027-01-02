@@ -84,6 +84,12 @@ pre { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 </div>
 <section id="settings" aria-label="Encoding settings">
   <label>Mode <select id="mode"><option value="cbr">Constant bitrate</option><option value="abr">Average bitrate</option><option value="vbr">Constant quality (VBR)</option></select></label>
+  <label>Output rate <select id="output-rate">
+    <option value="0">Automatic</option>
+    <optgroup label="MPEG-1"><option value="48000">48 kHz</option><option value="44100">44.1 kHz</option><option value="32000">32 kHz</option></optgroup>
+    <optgroup label="MPEG-2"><option value="24000">24 kHz</option><option value="22050">22.05 kHz</option><option value="16000">16 kHz</option></optgroup>
+    <optgroup label="MPEG-2.5"><option value="12000">12 kHz</option><option value="11025">11.025 kHz</option><option value="8000">8 kHz</option></optgroup>
+  </select></label>
   <label><span id="value-name">Bitrate</span> <select id="value"></select></label>
   <button id="encode" disabled>Encode</button>
   <progress id="progress" value="0" max="1" hidden aria-label="Encoding progress"></progress>
@@ -141,6 +147,7 @@ pre { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 </dialog>
 <script>
 const $ = (id) => document.getElementById(id);
+const LSF = [160, 144, 128, 112, 96, 80, 64, 56, 48, 40, 32, 24, 16, 8];
 const KBPS = [320, 256, 224, 192, 160, 128, 112, 96, 80, 64, 56, 48, 40, 32];
 const INPUT_WORKER = /*INPUT_WORKER*/"";
 const WORKER = /*WORKER*/"";
@@ -368,9 +375,19 @@ document.querySelectorAll("[data-say]").forEach((b) => (b.onclick = () => {
 // encoding
 $("mode").onchange = () => {
   const vbr = $("mode").value === "vbr";
+  const hz = +$("output-rate").value;
+  const indexed = hz === 0 ? [...new Set([...KBPS, ...LSF])].sort((a, b) => b - a) : hz < 32000 ? LSF : KBPS;
+  const rates = $("mode").value === "abr"
+    ? Array.from({ length: indexed[0] - indexed.at(-1) + 1 }, (_, i) => indexed[0] - i)
+    : indexed;
   $("value-name").textContent = vbr ? "Quality" : "Bitrate";
-  $("value").replaceChildren(...(vbr ? [...Array(10).keys()].map((q) => new Option(["0 (best)"][q] ?? (q === 9 ? "9 (smallest)" : q), q)) : KBPS.map((k) => new Option(k + " kbps", k))));
+  $("value").replaceChildren(...(vbr ? [...Array(10).keys()].map((q) => new Option(["0 (best)"][q] ?? (q === 9 ? "9 (smallest)" : q), q)) : rates.map((k) => new Option(k + " kbps", k))));
   $("value").value = vbr ? 2 : 128;
+};
+$("output-rate").onchange = () => {
+  const old = $("value").value;
+  $("mode").onchange();
+  if ([...$("value").options].some((o) => o.value === old)) $("value").value = old;
 };
 $("mode").onchange();
 
@@ -442,7 +459,7 @@ $("encode").onclick = () => {
   $("progress").hidden = false;
   $("progress").value = 0;
   result("");
-  worker.postMessage({ id: ++job, wasm: bytes, pcm: from.pcm, settings: { sampleRate: from.rate, mode, kbps: value, quality: value } });
+  worker.postMessage({ id: ++job, wasm: bytes, pcm: from.pcm, settings: { sampleRate: from.rate, outputRate: +$("output-rate").value, mode, kbps: value, quality: value } });
   worker.onmessage = async ({ data: d }) => {
     if (d.id !== job) return;
     if (d.done !== undefined) return void ($("progress").value = d.done);

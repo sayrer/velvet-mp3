@@ -164,7 +164,8 @@ pub struct Layout {
     pub block: Block,
     pub nbands: usize,
     pub edges: [usize; 40],
-    pub long_edges: Option<&'static [usize; 23]>,
+    pub regions: huffman::Regions,
+    pub lsf: bool,
     pub band_scale: [f32; 39],
     pub band_power: [f32; 39],
     pub band_loss_tilt: [f32; 39],
@@ -175,7 +176,7 @@ pub struct Layout {
 impl Layout {
     pub fn new(block: Block, rate: usize, shape: &Shape) -> Self {
         let mut edges = [0usize; 40];
-        let (nbands, long_edges) = if block == Block::Short {
+        let (nbands, regions) = if block == Block::Short {
             let mut idx = 0;
             edges[0] = 0;
             for e in SFB_SHORT[rate].windows(2) {
@@ -185,17 +186,18 @@ impl Layout {
                     idx += 1;
                 }
             }
-            (idx, None)
+            (idx, huffman::Regions::Fixed(edges[9]))
         } else {
             edges[..23].copy_from_slice(&SFB_LONG[rate]);
             // regions are free only in normal blocks
-            (22, (block == Block::Long).then_some(&SFB_LONG[rate]))
+            let bands = &SFB_LONG[rate];
+            (22, if block == Block::Long { huffman::Regions::Long(bands) } else { huffman::Regions::Fixed(bands[8]) })
         };
         let mut band_scale = [0f32; 39];
         let mut band_power = [0f32; 39];
         let mut band_loss_tilt = [0f32; 39];
         let mut band_lift = [false; 39];
-        let hz = [44100.0, 48000.0, 32000.0][rate] / (2 * LINES) as f32;
+        let hz = crate::encoder::RATES[rate] as f32 / (2 * LINES) as f32;
         for b in 0..nbands {
             let n = edges[b + 1] - edges[b];
             let place = 2.0 * b as f32 / (nbands - 1) as f32 - 1.0;
@@ -204,7 +206,7 @@ impl Layout {
             band_loss_tilt[b] = shape.loss_tilt * place;
             band_lift[b] = block != Block::Short && shape.lift > 0.0 && (edges[b] + edges[b + 1]) as f32 * 0.5 * hz >= shape.lift_from;
         }
-        Layout { block, nbands, edges, long_edges, band_scale, band_power, band_loss_tilt, band_lift }
+        Layout { block, nbands, edges, regions, lsf: rate >= 3, band_scale, band_power, band_loss_tilt, band_lift }
     }
 
     #[inline(always)]
@@ -260,13 +262,19 @@ pub struct Tables {
 }
 
 impl Tables {
-    /// `kbps`: bitrate of all channels; `rate`: samples per second.
-    pub fn new(kbps: f32, channels: usize, rate: f32, vbr: bool) -> Self {
-        let mut t = Tables::default();
+    /// `kbps`: bitrate of all channels; `index` and `rate`: sample rate.
+    pub fn new(kbps: f32, channels: usize, index: usize, rate: f32, vbr: bool) -> Self {
+        let mut t = Tables { shape: Shape::for_rate(index), ..Tables::default() };
         let all = kbps;
         let kbps = kbps / channels as f32;
-        if t.shape.lowpass == 0.0 {
+        if index >= 3 && t.shape.lowpass == 0.0 {
+            let bits = kbps * 1000.0 / rate * if channels == 2 { t.shape.cut_stereo } else { 1.0 };
+            t.shape.lowpass = (t.shape.cut + t.shape.cut_slope * bits.p_log2()).clamp(0.2, 0.98) * 0.5 * rate;
+        } else if t.shape.lowpass == 0.0 {
             t.shape.lowpass = lowpass(all, channels, vbr, t.shape.pass + t.shape.pass_low * (-(kbps * 1000.0 / rate / 1.45).p_log2()).max(0.0));
+        }
+        if rate < 32000.0 {
+            t.shape.lowpass = t.shape.lowpass.min(rate * 0.49);
         }
         let bits = kbps * 1000.0 / rate; // per line, on average
         // 128 kbps in stereo is the reference
@@ -368,6 +376,359 @@ pub struct Granule {
     prebaked: Option<alloc::boxed::Box<PrebakedVbr>>,
     #[cfg(all(feature = "apple", target_vendor = "apple"))]
     prebaked_est: Option<alloc::boxed::Box<PrebakedCbrEst>>,
+}
+
+/// Intermediate state from a draft pass that can be resumed directly into full polish/trim without re-searching.
+pub struct DraftState {
+    band_state: [(f32, f32); 39],
+    band_step: [f32; 39],
+    band_max: [u16; 39],
+    d_band: [f32; 39],
+    d: f32,
+    plan_first: Coding,
+    tail_len: usize,
+    sf_bits: usize,
+}
+
+impl Granule {
+    /// Prepare a draft fit for `price`, writing quantized values into `c`.
+    /// Returns `Some(state)` when the first try succeeded (`most <= MAX_VALUE`, `bits <= MAX_BITS`, finite distortion)
+    /// and `actual_bits` did not already exceed `max_draft_bits`; returns `Err(true)` if the frame definitely exceeds
+    /// `max_draft_bits` (so the caller can reject immediately without fallback), or `Err(false)` to fall back to `fit_into`.
+    pub fn prepare_draft_into(
+        &self,
+        price: f32,
+        c: &mut Choice,
+        max_draft_bits: usize,
+        actual_sf_bits: impl FnOnce(&Choice) -> usize,
+    ) -> Result<(DraftState, usize), bool> {
+        #[cfg(all(feature = "apple", target_vendor = "apple"))]
+        if self.prebaked.is_some() {
+            return Err(false);
+        }
+        let mut band_state = [(0f32, 0f32); 39];
+        let mut band_step = [0f32; 39];
+        let mut band_max = [0u16; 39];
+        if !self.search_and_quantize_into(price, c, &mut band_state, &mut band_step, &mut band_max) {
+            return Err(false);
+        }
+        if self.tables.shape.lift > 0.0 {
+            self.lift(c, price, &mut band_state, &mut band_step, &mut band_max);
+        }
+        let (plan_first, tail_len) = huffman::plan_first_tail(&self.tables.packed, &c.ix, self.layout.regions);
+        let sf_bits = self.scalefactor_bits(c);
+        let draft_huff_bits = if tail_len <= 24 {
+            if plan_first.bits + sf_bits > MAX_BITS {
+                return Err(false);
+            }
+            plan_first.bits
+        } else {
+            let p_fast = huffman::plan_fast(&self.tables.packed, &c.ix, self.layout.regions);
+            if p_fast.bits + sf_bits > MAX_BITS {
+                return Err(false);
+            }
+            p_fast.bits
+        };
+        let actual_bits = draft_huff_bits + actual_sf_bits(c);
+        if actual_bits > max_draft_bits {
+            return Err(true);
+        }
+        let mut d_band = [0f32; 39];
+        let nbands = self.layout.nbands;
+        let mut d = 0.0f32;
+        let has_curves = self.curves.len() == nbands;
+        for (b, &(n, left)) in band_state[..nbands].iter().enumerate() {
+            let db = if left == 0.0 && has_curves && n == self.energy[b] {
+                self.curves[b].d[STEPS - 1]
+            } else {
+                self.distortion(b, n, left)
+            };
+            d_band[b] = db;
+            d += db;
+        }
+        if !d.is_finite() {
+            return Err(false);
+        }
+        let st = DraftState { band_state, band_step, band_max, d_band, d, plan_first, tail_len, sf_bits };
+        Ok((st, actual_bits))
+    }
+
+    /// Complete a `full = true` fit from `DraftState`, bit-identical to `fit_into(price, true, c)`.
+    pub fn finish_full_from_draft(&self, price: f32, c: &mut Choice, mut st: DraftState) {
+        let has_curves = self.curves.len() == self.layout.nbands;
+        let mut plan = st.plan_first;
+        let mut short_tail = st.tail_len <= 24;
+        let mut d = st.d;
+        if POLISH > 0 && price < 1e8 && has_curves && d.is_finite() {
+            let bits = plan.bits + st.sf_bits;
+            if bits <= MAX_BITS {
+                c.coding = plan;
+                c.bits = bits;
+                c.distortion = d;
+                if self.polish_notrim(c, price, &mut st.band_state, &mut st.band_step, &mut st.band_max, &mut st.d_band, &mut short_tail) {
+                    plan = c.coding;
+                    d = c.distortion;
+                }
+            }
+        }
+        let mut need_optimal_plan = !short_tail;
+        if plan.big_values > 0 || plan.quads > 0 {
+            let mut state2 = st.band_state;
+            let mut undo: [(u16, u16); 64] = [(0, 0); 64];
+            let mut undo_overflow: Vec<(u16, u16)> = Vec::new();
+            let mut n_undo = 0usize;
+            let (saved, replan, changed_mask) = self.trim_fused(
+                price,
+                &plan,
+                &st.band_step,
+                &st.band_max,
+                &mut state2,
+                &mut c.ix,
+                &mut undo,
+                &mut n_undo,
+                &mut undo_overflow,
+            );
+            if saved != 0 {
+                let plan2 = if replan {
+                    need_optimal_plan = false;
+                    huffman::plan_fast(&self.tables.packed, &c.ix, self.layout.regions)
+                } else {
+                    Coding { bits: (plan.bits as isize - saved) as usize, ..plan }
+                };
+                let mut d_delta = 0.0f32;
+                let mut new_d = st.d_band;
+                let mut m = changed_mask;
+                while m != 0 {
+                    let b = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let db = self.distortion(b, state2[b].0, state2[b].1);
+                    new_d[b] = db;
+                    d_delta += db - st.d_band[b];
+                }
+                if d_delta + price * (plan2.bits as f32 - plan.bits as f32) < 0.0 {
+                    plan = plan2;
+                    d += d_delta;
+                    st.band_state = state2;
+                    st.d_band = new_d;
+                } else {
+                    need_optimal_plan = !short_tail;
+                    for &(idx, old) in undo_overflow.iter().rev() {
+                        c.ix[idx as usize] = old;
+                    }
+                    for &(idx, old) in undo[..n_undo].iter().rev() {
+                        c.ix[idx as usize] = old;
+                    }
+                }
+            }
+        }
+        if need_optimal_plan {
+            plan = huffman::plan_fast(&self.tables.packed, &c.ix, self.layout.regions);
+        }
+        if plan.quads > 0 && self.tables.shape.lift > 0.0 {
+            d += self.lift_end(c, price, &mut plan, &mut st.band_state, &mut st.d_band);
+        }
+        c.coding = plan;
+        c.bits = c.coding.bits + self.scalefactor_bits(c);
+        c.distortion = if c.bits <= MAX_BITS { d } else { f32::INFINITY };
+    }
+
+    fn search_and_quantize_into(
+        &self,
+        price: f32,
+        out: &mut Choice,
+        band_state: &mut [(f32, f32); 39],
+        band_step: &mut [f32; 39],
+        band_max: &mut [u16; 39],
+    ) -> bool {
+        let top = self.curves.iter().map(|c| c.zero).max().unwrap().min(255 - UNITY);
+        let new = || Pick { cost: f32::MAX, ..Default::default() };
+        let mut best = [new(), new(), new(), new()];
+        if self.layout.block == Block::Short {
+            let gains = GAINS.min((top + UNITY + 1) as usize);
+            let mut cost = [[0f32; GAINS + 64]; 39];
+            self.fill_short_cost(price, top, &mut cost);
+            self.short_config_shift::<2>(&cost, price, 0, gains, &mut best[0]);
+            self.short_config_shift::<4>(&cost, price, 1, gains, &mut best[2]);
+            let mut best_idx = 0usize;
+            for i in 1..4 {
+                if best[i].cost < best[best_idx].cost {
+                    best_idx = i;
+                }
+            }
+            let p = &best[best_idx];
+            if p.cost < f32::MAX {
+                self.choose_into(&cost, top, p, out);
+                return self.quantize_only(out, band_state, band_step, band_max);
+            }
+            *out = Choice::default();
+            return true;
+        }
+        let mut top_e = -UNITY;
+        let mut min_coded_e = 255 - UNITY;
+        for c in &self.curves {
+            let be = self.best_band_e(c, price);
+            if be > top_e {
+                top_e = be;
+            }
+            if be < c.zero && be < min_coded_e {
+                min_coded_e = be;
+            }
+        }
+        let top_win = (top_e + 4).min(top);
+        let gains = LONG_GAINS.min((top_win + UNITY + 1).max(1) as usize);
+        let need_scale1 = top_win - min_coded_e > 24;
+        if self.layout.lsf {
+            if need_scale1 {
+                let mut cost = [[0f32; LONG_GAINS + 64]; 22];
+                self.fill_long_cost::<{ LONG_GAINS + 64 }, 76, 44>(price, top_win, &mut cost);
+                self.long_config_lsf_shift::<{ LONG_GAINS + 64 }, 2, 44, 28>(&cost, price, 0, gains, &mut best[0]);
+                self.long_config_lsf_shift::<{ LONG_GAINS + 64 }, 4, 72, 40>(&cost, price, 1, gains, &mut best[2]);
+                let p = if best[2].cost < best[0].cost { &best[2] } else { &best[0] };
+                if p.cost < f32::MAX {
+                    self.choose_into(&cost, top_win, p, out);
+                    return self.quantize_only(out, band_state, band_step, band_max);
+                }
+            } else {
+                let mut cost = [[0f32; LONG_GAINS + 32]; 22];
+                self.fill_long_cost::<{ LONG_GAINS + 32 }, 46, 30>(price, top_win, &mut cost);
+                self.long_config_lsf_shift::<{ LONG_GAINS + 32 }, 2, 44, 28>(&cost, price, 0, gains, &mut best[0]);
+                let p = &best[0];
+                if p.cost < f32::MAX {
+                    self.choose_into(&cost, top_win, p, out);
+                    return self.quantize_only(out, band_state, band_step, band_max);
+                }
+            }
+        } else if need_scale1 {
+            let mut cost = [[0f32; LONG_GAINS + 64]; 22];
+            self.fill_long_cost::<{ LONG_GAINS + 64 }, 76, 56>(price, top_win, &mut cost);
+            {
+                let [plain, pre] = &mut best[0..2] else { unreachable!() };
+                self.long_config_shift::<{ LONG_GAINS + 64 }, 2, 44, 34>(&cost, price, 0, gains, [plain, pre]);
+            }
+            {
+                let [plain, pre] = &mut best[2..4] else { unreachable!() };
+                self.long_config_shift::<{ LONG_GAINS + 64 }, 4, 72, 52>(&cost, price, 1, gains, [plain, pre]);
+            }
+            let mut best_idx = 0usize;
+            for i in 1..4 {
+                if best[i].cost < best[best_idx].cost {
+                    best_idx = i;
+                }
+            }
+            let p = &best[best_idx];
+            if p.cost < f32::MAX {
+                self.choose_into(&cost, top_win, p, out);
+                return self.quantize_only(out, band_state, band_step, band_max);
+            }
+        } else {
+            let mut cost = [[0f32; LONG_GAINS + 32]; 22];
+            self.fill_long_cost::<{ LONG_GAINS + 32 }, 46, 36>(price, top_win, &mut cost);
+            {
+                let [plain, pre] = &mut best[0..2] else { unreachable!() };
+                self.long_config_shift::<{ LONG_GAINS + 32 }, 2, 44, 34>(&cost, price, 0, gains, [plain, pre]);
+            }
+            let p = if best[1].cost < best[0].cost { &best[1] } else { &best[0] };
+            if p.cost < f32::MAX {
+                self.choose_into(&cost, top_win, p, out);
+                return self.quantize_only(out, band_state, band_step, band_max);
+            }
+        }
+        *out = Choice::default();
+        true
+    }
+
+    #[inline(always)]
+    fn best_band_e(&self, c: &Curve, price: f32) -> i32 {
+        if c.best_price == price {
+            c.best_e
+        } else if c.first == STEPS - 1 {
+            c.zero
+        } else {
+            let mut bk = STEPS - 1;
+            let mut bj = c.d[STEPS - 1] + price * c.r[STEPS - 1];
+            let ds = &c.d[c.first..STEPS - 1];
+            let rs = &c.r[c.first..STEPS - 1];
+            let d_ch = ds.rchunks_exact(4);
+            let r_ch = rs.rchunks_exact(4);
+            let d_rem = d_ch.remainder();
+            let r_rem = r_ch.remainder();
+            let mut best_j = [bj; 4];
+            let mut best_k = [STEPS - 1; 4];
+            let mut k_hi = STEPS - 2;
+            for (dc, rc) in d_ch.zip(r_ch) {
+                let d4 = [dc[3], dc[2], dc[1], dc[0]];
+                let r4 = [rc[3], rc[2], rc[1], rc[0]];
+                let k4 = [k_hi, k_hi - 1, k_hi - 2, k_hi - 3];
+                for l in 0..4 {
+                    let j = d4[l] + price * r4[l];
+                    let better = j < best_j[l];
+                    best_j[l] = if better { j } else { best_j[l] };
+                    best_k[l] = if better { k4[l] } else { best_k[l] };
+                }
+                k_hi = k_hi.wrapping_sub(4);
+            }
+            for l in 0..4 {
+                if best_j[l] < bj || (best_j[l] == bj && best_k[l] > bk) {
+                    bj = best_j[l];
+                    bk = best_k[l];
+                }
+            }
+            for l in (0..d_rem.len()).rev() {
+                let j = d_rem[l] + price * r_rem[l];
+                if j < bj {
+                    bj = j;
+                    bk = c.first + l;
+                }
+            }
+            c.zero - (STEPS - 1 - bk) as i32
+        }
+    }
+
+    #[inline(never)]
+    fn fill_short_cost(&self, price: f32, top: i32, cost: &mut [[f32; GAINS + 64]; 39]) {
+        for (b, (a, c)) in cost.iter_mut().zip(&self.curves).enumerate() {
+            let lim = if b < 18 {
+                GAINS + 60
+            } else if b < 36 {
+                GAINS + 28
+            } else {
+                GAINS
+            };
+            let row = &mut a[..lim];
+            let slope = price * c.width * 0.1875;
+            let ahead = ((top - c.zero) as usize).min(lim);
+            let known = (ahead + STEPS - c.first).min(lim);
+            row[..ahead].fill(c.d[STEPS - 1] + price * c.r[STEPS - 1]);
+            let take = known - ahead;
+            if take > 0 {
+                let ds = &c.d[STEPS - take..STEPS];
+                let rs = &c.r[STEPS - take..STEPS];
+                let mut dst_ch = row[ahead..known].chunks_exact_mut(4);
+                let d_ch = ds.rchunks_exact(4);
+                let r_ch = rs.rchunks_exact(4);
+                for ((dst, d), r) in (&mut dst_ch).zip(d_ch).zip(r_ch) {
+                    let d4 = [d[3], d[2], d[1], d[0]];
+                    let r4 = [r[3], r[2], r[1], r[0]];
+                    for l in 0..4 {
+                        dst[l] = d4[l] + price * r4[l];
+                    }
+                }
+                let rem = dst_ch.into_remainder();
+                let rlen = rem.len();
+                for (l, dst) in rem.iter_mut().enumerate() {
+                    let idx = rlen - 1 - l;
+                    *dst = ds[idx] + price * rs[idx];
+                }
+            }
+            if known < lim {
+                let mut last = row[known - 1];
+                for dst in &mut row[known..] {
+                    last += slope;
+                    *dst = last;
+                }
+            }
+        }
+    }
 }
 
 impl Granule {
@@ -628,6 +989,9 @@ impl Granule {
         cbr_prices: Option<(&[f32; 42], usize)>,
     ) -> Option<PendingMeasureBatch> {
         use crate::apple::{BandTask, CbrGrTask, VbrGrTask};
+        if granules.first().is_some_and(|g| g.layout.lsf) {
+            return None;
+        }
         let ng = granules.len();
         if ng == 0 {
             return Some(PendingMeasureBatch {
@@ -1701,24 +2065,9 @@ impl Granule {
         if self.layout.block == Block::Short {
             let gains = GAINS.min((top + UNITY + 1) as usize);
             let mut cost = [[0f32; GAINS + 64]; 39];
-            for (a, c) in cost.iter_mut().zip(&self.curves) {
-                let slope = price * c.width * 0.1875;
-                let ahead = (top - c.zero) as usize;
-                let known = (ahead + STEPS - c.first).min(a.len());
-                let ahead = ahead.min(a.len());
-                a[..ahead].fill(c.d[STEPS - 1] + price * c.r[STEPS - 1]);
-                for ((a, &d), &r) in a[ahead..known].iter_mut().zip(c.d.iter().rev()).zip(c.r.iter().rev()) {
-                    *a = d + price * r;
-                }
-                let mut last = a[known - 1];
-                for a in &mut a[known..] {
-                    last += slope;
-                    *a = last;
-                }
-            }
-            for scale in 0..2u8 {
-                self.short_config(&cost, price, scale, gains, &mut best[scale as usize * 2]);
-            }
+            self.fill_short_cost(price, top, &mut cost);
+            self.short_config_shift::<2>(&cost, price, 0, gains, &mut best[0]);
+            self.short_config_shift::<4>(&cost, price, 1, gains, &mut best[2]);
             return self.finalize_picks_into(&cost, top, price, full, &mut best, out);
         }
         // Long blocks (~95% of granules): find highest band optimum without allocating a 5.6 KB `j_rev` buffer,
@@ -1779,7 +2128,21 @@ impl Granule {
         let top_win = (top_e + 4).min(top);
         let gains = LONG_GAINS.min((top_win + UNITY + 1).max(1) as usize);
         let need_scale1 = top_win - min_coded_e > 24;
-        if need_scale1 {
+        if self.layout.lsf {
+            // In LSF table 0 preflag is always zero, so high bands skip `PRETAB` padding and the `pre = 1` search.
+            if need_scale1 {
+                let mut cost = [[0f32; LONG_GAINS + 64]; 22];
+                self.fill_long_cost::<{ LONG_GAINS + 64 }, 76, 44>(price, top_win, &mut cost);
+                self.long_config_lsf_shift::<{ LONG_GAINS + 64 }, 2, 44, 28>(&cost, price, 0, gains, &mut best[0]);
+                self.long_config_lsf_shift::<{ LONG_GAINS + 64 }, 4, 72, 40>(&cost, price, 1, gains, &mut best[2]);
+                self.finalize_picks_into(&cost, top_win, price, full, &mut best, out)
+            } else {
+                let mut cost = [[0f32; LONG_GAINS + 32]; 22];
+                self.fill_long_cost::<{ LONG_GAINS + 32 }, 46, 30>(price, top_win, &mut cost);
+                self.long_config_lsf_shift::<{ LONG_GAINS + 32 }, 2, 44, 28>(&cost, price, 0, gains, &mut best[0]);
+                self.finalize_picks_into(&cost, top_win, price, full, &mut best, out)
+            }
+        } else if need_scale1 {
             let mut cost = [[0f32; LONG_GAINS + 64]; 22];
             self.fill_long_cost::<{ LONG_GAINS + 64 }, 76, 56>(price, top_win, &mut cost);
             {
@@ -2141,7 +2504,7 @@ impl Granule {
             for b in 0..self.layout.nbands {
                 d += if (changed_mask & (1u64 << b)) != 0 { new_d_band[b] } else { d_band[b] };
             }
-            let (coding, tail_len) = huffman::plan_first_tail(&self.tables.packed, &c.ix, self.layout.long_edges);
+            let (coding, tail_len) = huffman::plan_first_tail(&self.tables.packed, &c.ix, self.layout.regions);
             let bits = coding.bits + self.scalefactor_bits(c);
             let distortion = if bits <= MAX_BITS { d } else { f32::INFINITY };
             if distortion + price * (bits as f32) < cost(c) {
@@ -2469,7 +2832,7 @@ impl Granule {
             for b in 0..self.layout.nbands {
                 d += if (changed_mask & (1u64 << b)) != 0 { new_d_band[b] } else { d_band[b] };
             }
-            let coding = huffman::plan(&self.tables.packed, &c.ix, self.layout.long_edges);
+            let coding = huffman::plan(&self.tables.packed, &c.ix, self.layout.regions);
             let bits = coding.bits + self.scalefactor_bits(c);
             let distortion = if bits <= MAX_BITS { d } else { f32::INFINITY };
             if distortion + price * (bits as f32) < cost(c) {
@@ -2508,12 +2871,12 @@ impl Granule {
 
     #[inline(always)]
     fn cuts(&self, c: &Coding) -> [usize; 2] {
-        match self.layout.long_edges {
-            Some(e) => {
+        match self.layout.regions {
+            huffman::Regions::Long(e) => {
                 let a = c.region0 as usize + 1;
                 [e[a], e[(a + c.region1 as usize + 1).min(22)]]
             }
-            None => [36, 576],
+            huffman::Regions::Fixed(cut) => [cut, 576],
         }
     }
 
@@ -2977,48 +3340,113 @@ impl Granule {
         }
     }
 
-    fn short_config(&self, cost: &[[f32; GAINS + 64]; 39], price: f32, scale: u8, gains: usize, best: &mut Pick) {
-        let shift = 2usize << scale;
+    fn long_config_lsf_shift<const COLS: usize, const SHIFT: usize, const M_LOW: usize, const M_HIGH: usize>(
+        &self,
+        cost: &[[f32; COLS]; 22],
+        price: f32,
+        scale: u8,
+        gains: usize,
+        best: &mut Pick,
+    ) {
+        let mut low = [[0f32; LONG_GAINS]; 5];
+        low.iter_mut().for_each(|s| s.copy_from_slice(&cost[21][..LONG_GAINS]));
+        for row in cost.iter().take(11) {
+            least_n_shift::<LONG_GAINS, M_LOW, SHIFT, 4>(row, &mut low);
+        }
+        for (n, sum) in low.iter_mut().enumerate() {
+            let bits = price * (n * 11) as f32;
+            for s in sum.iter_mut() {
+                *s += bits;
+            }
+        }
+        let mut h0 = [[0f32; LONG_GAINS]; 4];
+        for row in &cost[11..21] {
+            least_n3_shift::<LONG_GAINS, M_HIGH, SHIFT>(row, &mut h0);
+        }
+        for (n, sum) in h0.iter_mut().enumerate() {
+            let bits = price * (n * 10) as f32;
+            for s in sum.iter_mut() {
+                *s += bits;
+            }
+        }
+        if gains == LONG_GAINS {
+            let mut best_c = best.cost;
+            let mut best_k = usize::MAX;
+            for (k, s) in SLEN.iter().enumerate() {
+                let c = min_sum_16(&low[s[0] as usize], &h0[s[1] as usize]);
+                let better = c < best_c;
+                best_c = if better { c } else { best_c };
+                best_k = if better { k } else { best_k };
+            }
+            if best_k != usize::MAX {
+                let s = SLEN[best_k];
+                let a = &low[s[0] as usize];
+                let b = &h0[s[1] as usize];
+                let mut eq = 0u32;
+                for i in 0..16 {
+                    eq |= (((a[i] + b[i]) == best_c) as u32) << i;
+                }
+                let at = eq.trailing_zeros() as usize;
+                *best = Pick { cost: best_c, at, scale, pre: false, compress: best_k, sub: [0; 3] };
+            }
+        } else {
+            for (k, s) in SLEN.iter().enumerate() {
+                if let Some((c, at)) = below_sum(&low[s[0] as usize][..gains], &h0[s[1] as usize][..gains], best.cost) {
+                    *best = Pick { cost: c, at, scale, pre: false, compress: k, sub: [0; 3] };
+                }
+            }
+        }
+    }
+
+    fn short_config_shift<const SHIFT: usize>(&self, cost: &[[f32; GAINS + 64]; 39], price: f32, scale: u8, gains: usize, best: &mut Pick) {
         // cost of each window at each gain, before the subblock gain
-        let mut sum = [[[[0f32; GAINS]; 5]; 2]; 3];
+        let mut sum0 = [[[0f32; GAINS]; 5]; 3];
+        let mut sum1 = [[[0f32; GAINS]; 4]; 3];
         for w in 0..3 {
-            for b in 0..12 {
-                least(&cost[b * 3 + w], shift, &mut sum[w][(b >= 6) as usize], if b < 6 { 4 } else { 3 });
+            for b in 0..6 {
+                if SHIFT == 2 {
+                    least_n_shift::<GAINS, { GAINS + 28 }, 2, 4>(&cost[b * 3 + w], &mut sum0[w]);
+                } else {
+                    least_n_shift::<GAINS, { GAINS + 56 }, 4, 4>(&cost[b * 3 + w], &mut sum0[w]);
+                }
+            }
+            for b in 6..12 {
+                if SHIFT == 2 {
+                    least_n3_shift::<GAINS, { GAINS + 12 }, 2>(&cost[b * 3 + w], &mut sum1[w]);
+                } else {
+                    least_n3_shift::<GAINS, { GAINS + 24 }, 4>(&cost[b * 3 + w], &mut sum1[w]);
+                }
             }
         }
         for (k, s) in SLEN.iter().enumerate() {
             let (a, b) = (s[0] as usize, s[1] as usize);
             let mut total = [price * (18 * (a + b)) as f32; GAINS];
             for w in 0..3 {
-                let sa = &sum[w][0][a];
-                let sb = &sum[w][1][b];
+                let sa = &sum0[w][a];
+                let sb = &sum1[w][b];
                 let sc = &cost[36 + w];
-                let mut m = [0f32; GAINS];
-                for i in 0..GAINS {
-                    m[i] = sa[i] + sb[i] + sc[i];
+                // Single-pass backwards stride-8 suffix min computes min_{g in 0..8, i+8g < 64} (sa + sb + sc)[i + 8g]
+                // directly in 2 NEON regs without storing `m[64]` (56 fmins instead of 136, bit-identical).
+                let mut cur = [0f32; 8];
+                for j in 0..8 {
+                    let v = sa[56 + j] + sb[56 + j] + sc[56 + j];
+                    cur[j] = v;
+                    total[56 + j] += v;
                 }
-                // 3 doubling passes (by = 8, 16, 32) compute min_{g in 0..8, i+8g < GAINS} one[i + 8*g] in pure NEON.
-                for i in 0..GAINS - 8 {
-                    let v = m[i + 8];
-                    m[i] = if v < m[i] { v } else { m[i] };
-                }
-                for i in 0..GAINS - 16 {
-                    let v = m[i + 16];
-                    m[i] = if v < m[i] { v } else { m[i] };
-                }
-                for i in 0..GAINS - 32 {
-                    let v = m[i + 32];
-                    m[i] = if v < m[i] { v } else { m[i] };
-                }
-                for i in 0..GAINS {
-                    total[i] += m[i];
+                for base in (0..56).step_by(8).rev() {
+                    for j in 0..8 {
+                        let v = sa[base + j] + sb[base + j] + sc[base + j];
+                        let mn = if v < cur[j] { v } else { cur[j] };
+                        cur[j] = mn;
+                        total[base + j] += mn;
+                    }
                 }
             }
             if let Some((c, at)) = below(&total[..gains], best.cost) {
                 let mut sub = [0u8; 3];
                 for w in 0..3 {
-                    let sa = &sum[w][0][a];
-                    let sb = &sum[w][1][b];
+                    let sa = &sum0[w][a];
+                    let sb = &sum1[w][b];
                     let sc = &cost[36 + w];
                     let mut bm = sa[at] + sb[at] + sc[at];
                     let mut bg = 0u8;
@@ -3078,20 +3506,17 @@ impl Granule {
         }
     }
 
-    /// Quantize for real, count the bits, and measure the noise (fuses quantization + noise accumulation).
-    fn finish(
+    /// Quantize all bands into `c.ix`, returning `true` if every line fit `<= MAX_VALUE`.
+    fn quantize_only(
         &self,
         c: &mut Choice,
-        price: f32,
-        full: bool,
         band_state: &mut [(f32, f32); 39],
-        d_band: &mut [f32; 39],
-    ) {
+        band_step: &mut [f32; 39],
+        band_max: &mut [u16; 39],
+    ) -> bool {
         let up = self.tables.shape.up;
         let pow43 = &self.tables.pow43;
         let nbands = self.layout.nbands;
-        let mut band_step = [0f32; 39];
-        let mut band_max = [0u16; 39];
         let mut most = 0u32;
         for b in 0..nbands {
             let exp = self.exponent(c, b);
@@ -3271,8 +3696,23 @@ impl Granule {
             }
             band_state[b] = (n0 + n1, l0 + l1);
         }
+        most <= MAX_VALUE as u32
+    }
+
+    /// Quantize for real, count the bits, and measure the noise (fuses quantization + noise accumulation).
+    fn finish(
+        &self,
+        c: &mut Choice,
+        price: f32,
+        full: bool,
+        band_state: &mut [(f32, f32); 39],
+        d_band: &mut [f32; 39],
+    ) {
+        let mut band_step = [0f32; 39];
+        let mut band_max = [0u16; 39];
+        let ok = self.quantize_only(c, band_state, &mut band_step, &mut band_max);
         self.finish_from_quantized(c, price, full, band_state, &band_step, &band_max, d_band);
-        if most > MAX_VALUE as u32 {
+        if !ok {
             // a step too small for the largest line: never a choice, as the values were cut to fit
             c.distortion = f32::INFINITY;
         }
@@ -3295,10 +3735,10 @@ impl Granule {
             self.lift(c, price, band_state, &mut steps, &mut maxima);
         }
         let (mut plan, mut short_tail) = if full {
-            let (p, tl) = huffman::plan_first_tail(&self.tables.packed, &c.ix, self.layout.long_edges);
+            let (p, tl) = huffman::plan_first_tail(&self.tables.packed, &c.ix, self.layout.regions);
             (p, tl <= 24)
         } else {
-            (huffman::plan_fast(&self.tables.packed, &c.ix, self.layout.long_edges), true)
+            (huffman::plan_fast(&self.tables.packed, &c.ix, self.layout.regions), true)
         };
         let mut d = 0.0f32;
         let has_curves = self.curves.len() == nbands;
@@ -3346,7 +3786,7 @@ impl Granule {
             if saved != 0 {
                 let plan2 = if replan {
                     need_optimal_plan = false;
-                    huffman::plan_fast(&self.tables.packed, &c.ix, self.layout.long_edges)
+                    huffman::plan_fast(&self.tables.packed, &c.ix, self.layout.regions)
                 } else {
                     Coding { bits: (plan.bits as isize - saved) as usize, ..plan }
                 };
@@ -3377,7 +3817,7 @@ impl Granule {
             }
         }
         if need_optimal_plan {
-            plan = huffman::plan_fast(&self.tables.packed, &c.ix, self.layout.long_edges);
+            plan = huffman::plan_fast(&self.tables.packed, &c.ix, self.layout.regions);
         }
         if full && plan.quads > 0 && self.tables.shape.lift > 0.0 {
             d += self.lift_end(c, price, &mut plan, band_state, d_band);
@@ -4505,7 +4945,7 @@ impl PendingPolishBatch {
                     }
                     d_delta += o.d_band[b] - db[b];
                 }
-                t.coding = huffman::plan(&g.tables.packed, &t.ix, g.layout.long_edges);
+                t.coding = huffman::plan(&g.tables.packed, &t.ix, g.layout.regions);
                 t.bits = t.coding.bits + g.scalefactor_bits(&t);
                 let new_d = c.distortion + d_delta;
                 t.distortion = if t.bits <= MAX_BITS { new_d } else { f32::INFINITY };
@@ -4648,6 +5088,45 @@ fn least_dual_n_shift<const G: usize, const M: usize, const SHIFT: usize>(
     }
 }
 
+/// Adds to `sum[n][i]` the least of `cost[i + SHIFT * sf]` for sf below 2^n, for n in 0..=3 (LSF high bands).
+#[inline]
+fn least_n3_shift<const G: usize, const M: usize, const SHIFT: usize>(cost: &[f32], sum: &mut [[f32; G]; 4]) {
+    let s0 = &mut sum[0];
+    for i in 0..G {
+        s0[i] += cost[i];
+    }
+    let mut m = [0.0f32; M];
+    let c0 = &cost[..M];
+    let c1 = &cost[SHIFT..SHIFT + M];
+    for i in 0..M {
+        let (a, b) = (c0[i], c1[i]);
+        m[i] = if b < a { b } else { a };
+    }
+    let s1 = &mut sum[1];
+    for i in 0..G {
+        s1[i] += m[i];
+    }
+    let by2 = 2 * SHIFT;
+    let rest2 = M - by2;
+    for i in 0..rest2 {
+        let (a, b) = (m[i], m[i + by2]);
+        m[i] = if b < a { b } else { a };
+    }
+    let s2 = &mut sum[2];
+    for i in 0..G {
+        s2[i] += m[i];
+    }
+    let by3 = 4 * SHIFT;
+    for i in 0..G {
+        let (a, b) = (m[i], m[i + by3]);
+        m[i] = if b < a { b } else { a };
+    }
+    let s3 = &mut sum[3];
+    for i in 0..G {
+        s3[i] += m[i];
+    }
+}
+
 /// Adds to `sum[n][i]` the least of `cost[i + SHIFT * sf]` for sf below 2^n, for n up to `TOP` (`3` or `4`).
 /// Static unrolling ensures compile-time constant `by >= 4` and `rest` so LLVM emits pure 4-wide NEON with zero bounds checks.
 #[inline]
@@ -4702,15 +5181,6 @@ fn least_n_shift<const G: usize, const M: usize, const SHIFT: usize, const TOP: 
         for i in 0..G {
             s4[i] += m[i];
         }
-    }
-}
-
-fn least(cost: &[f32], shift: usize, sum: &mut [[f32; GAINS]; 5], top: usize) {
-    match (shift, top) {
-        (2, 3) => least_n_shift::<GAINS, { GAINS + 12 }, 2, 3>(cost, sum),
-        (2, _) => least_n_shift::<GAINS, { GAINS + 28 }, 2, 4>(cost, sum),
-        (_, 3) => least_n_shift::<GAINS, { GAINS + 24 }, 4, 3>(cost, sum),
-        _ => least_n_shift::<GAINS, { GAINS + 56 }, 4, 4>(cost, sum),
     }
 }
 
@@ -4802,7 +5272,7 @@ mod tests {
     #[cfg(all(feature = "apple", target_vendor = "apple"))]
     #[test]
     fn gpu_vbr_search_quant_matches_cpu() {
-        let tables = Arc::new(Tables::new(177.0, 2, 44100.0, true));
+        let tables = Arc::new(Tables::new(177.0, 2, 0, 44100.0, true));
         let layout = Arc::new(Layout::new(Block::Long, 0, &tables.shape));
         let mut seed = 777u32;
         let price = 0.006012f32;
@@ -4841,7 +5311,7 @@ mod tests {
     #[cfg(all(feature = "apple", target_vendor = "apple"))]
     #[test]
     fn gpu_cbr_estimate_matches_cpu() {
-        let tables = Arc::new(Tables::new(128.0, 2, 44100.0, false));
+        let tables = Arc::new(Tables::new(128.0, 2, 0, 44100.0, false));
         let layout = Arc::new(Layout::new(Block::Long, 0, &tables.shape));
         let mut seed = 999u32;
         let mut prices = [0.0f32; 42];

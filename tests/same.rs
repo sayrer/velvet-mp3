@@ -63,3 +63,34 @@ fn output_is_the_same_everywhere() {
     }
     assert_eq!(wrong, 0);
 }
+
+#[test]
+fn lower_rates_are_the_same_everywhere() {
+    #[cfg(all(feature = "apple", target_vendor = "apple"))]
+    let cases = [
+        (24000, 2, Mode::Cbr(64), 0xa9696f2f1bf950c2),
+        (22050, 1, Mode::Cbr(32), 0x4a7d3e79fdaed537),
+        (16000, 2, Mode::Vbr(4.0), 0x921dee7170ab29bb),
+        (12000, 2, Mode::Abr(40), 0x4a1f27438218dfaf),
+        (11025, 1, Mode::Cbr(16), 0xa43b74bc645f1390),
+        (8000, 1, Mode::Vbr(7.0), 0x191ea060971bfb01),
+    ];
+    #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+    let cases = [
+        (24000, 2, Mode::Cbr(64), 0x14a54f2aaac63169),
+        (22050, 1, Mode::Cbr(32), 0xc20a57e5eeef55b5),
+        (16000, 2, Mode::Vbr(4.0), 0xdf69cd58fe7785d7),
+        (12000, 2, Mode::Abr(40), 0xcbf0237ffb69351e),
+        (11025, 1, Mode::Cbr(16), 0xfa354aea1921a51a),
+        (8000, 1, Mode::Vbr(7.0), 0x5684e038ca1af359),
+    ];
+    let mut wrong = 0;
+    for (rate, channels, mode, sum) in cases {
+        let s = Settings { mode, output_rate: Some(rate), ..Default::default() };
+        let mp3 = encode(&signal(100_000, channels), rate, &s).unwrap().0;
+        let is = mp3.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+        println!("{rate} {channels} {mode:?} {is:#018x}");
+        wrong += (is != sum) as u32;
+    }
+    assert_eq!(wrong, 0);
+}

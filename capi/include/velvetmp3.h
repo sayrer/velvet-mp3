@@ -32,8 +32,9 @@ extern "C" {
 typedef struct velvet_encoder velvet_encoder;
 
 typedef enum {
-    VELVET_CBR = 0, /* constant bitrate: `kbps` is one of 32 40 48 56 64 80 96 112 128 160 192 224 256 320 */
-    VELVET_ABR = 1, /* average bitrate: `kbps` is any number from 32 to 320 */
+    VELVET_CBR = 0, /* MPEG-1: 32 40 48 56 64 80 96 112 128 160 192 224 256 320
+                       MPEG-2/2.5: 8 16 24 32 40 48 56 64 80 96 112 128 144 160 */
+    VELVET_ABR = 1, /* average kbps: MPEG-1 32 to 320, MPEG-2/2.5 8 to 160 */
     VELVET_VBR = 2  /* constant quality: `quality` from 0 (best) to below 10 (smallest), sized like LAME's -V */
 } velvet_mode;
 
@@ -57,8 +58,8 @@ typedef struct {
     float quality;
     uint32_t threads; /* 0: one per processor core. The output is the same for any number. */
     int32_t live;     /* not 0: delay the output by about one second instead of six, at a small loss in quality */
-    uint32_t output_rate; /* 32000, 44100 or 48000; 0 keeps that of the input where possible; only VBR of
-                             low quality goes down to 32000. */
+    uint32_t output_rate; /* MPEG-1: 32000 44100 48000, MPEG-2: 16000 22050 24000, MPEG-2.5: 8000 11025 12000.
+                             0 selects MPEG-1 when the requested bitrate allows it. */
 } velvet_config;
 
 /* VBR quality 2, all cores, automatic output rate. */

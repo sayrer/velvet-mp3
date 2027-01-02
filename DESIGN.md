@@ -14,16 +14,35 @@ Status: complete and tuned; results are in the [README](README.md). Open: listen
 Replace LAME for general use: better quality at the same size, faster, memory-safe, permissively licensed.
 
 ## In scope
-- All of MPEG-1 Layer III: 32, 44.1 and 48 kHz, and all 14 bitrates from 32 to 320 kbps. CBR, ABR, and
+- All indexed Layer III rates for MPEG-1, MPEG-2 and MPEG-2.5. CBR, ABR, and
   quality-targeted VBR. Mono and stereo, with per-frame mid/side.
 - Long, start, short and stop blocks; scalefac_scale, preflag, subblock gain, bit reservoir.
 - Xing/Info header with seek table, encoder delay and padding, for gapless playback.
-- Streaming (bounded delay) and whole-file encoding. Any usual input rate from 8 to 192 kHz is resampled to one of the three.
+- Streaming (bounded delay) and whole-file encoding. Any usual input rate from 8 to 192 kHz can be resampled to any of the nine output rates.
 - ID3v2.3 tags with cover and chapters.
 - Rust API, C ABI, Swift package (XCFramework), command-line tool.
 
 ## Out of scope
-MPEG-2/2.5 (sample rates below 32 kHz), free format, intensity stereo, decoding, LAME option or ABI compatibility, 32-bit CPUs.
+Free format, intensity stereo, decoding, LAME option or ABI compatibility, 32-bit CPUs.
+
+## Low sampling frequencies
+
+MPEG-2 and MPEG-2.5 keep the 576-line transform. Analysis still runs in pairs of granules, but each granule gets
+its own stereo decision, bit allocation and frame. An odd final granule can end a stream. Side information occupies
+9 bytes in mono or 17 in stereo. The reservoir offset has eight bits. Switched Huffman regions use the first eight
+long bands or nine short window bands, including the wider bands at 8 kHz.
+
+The quantizer uses the first non-intensity scalefactor table of ISO/IEC 13818-3, with implicit preflag zero.
+Each of the four partitions uses the smallest width that fits its scalefactors. Apple builds use the portable quantizer here. For ABR, plan indexed frame sizes by the estimated
+demand at a common price, then use the reservoir allocator on those capacities. Carry rounding error between chunks.
+When a CBR frame is too small to hold the gapless metadata, only the initial Info frame uses a higher bitrate index.
+
+MPEG-2 and MPEG-2.5 have their own constants (`set_mpeg2`, `set_mpeg25` in `params.rs`), nominal bitrates and prices for VBR. They came
+from an evolution strategy on tuning clips, against the encoder with the MPEG-1 constants. The gain on unseen clips was 1.4 points
+on average, and more in PESQ for speech. What changed most: more protection against pre-echo, less noise in the lowest bands and in the side channel.
+The cutoff follows the bits per line (`cut`, `cut_slope`). Below one bit per line a narrower band helps speech by PESQ while ViSQOL
+prefers a wide one; the slope is a compromise that keeps both at or above LAME nearly everywhere.
+VBR prices aim at the sizes of LAME's files. LAME limits MPEG-2.5 to 64 kbps, so at -V 0 and -V 1 in stereo Velvet's files are larger.
 
 ## Decoder compatibility
 Legal streams that common decoders get wrong; the encoder never writes them, and tests check for it.

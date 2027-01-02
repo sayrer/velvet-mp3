@@ -47,6 +47,13 @@ assert.throws(() => encode([], { sampleRate: 44100 }), /channels must be 1 or 2/
 assert.throws(() => encode([tone(10)], { sampleRate: 44100, mode: "CBR" }), /mode must be/);
 steady(() => assert.throws(() => new Encoder({ ...cbr, kbps: 129 })));
 
+for (const outputRate of [8000, 11025, 12000, 16000, 22050, 24000]) {
+  const mp3 = encode([tone(44100)], { sampleRate: 44100, outputRate, mode: "cbr", kbps: 24 });
+  assert.equal(mp3[1], outputRate < 16000 ? 0xe3 : 0xf3);
+  assert.equal(String.fromCharCode(...mp3.slice(13, 17)), "Info");
+}
+assert.throws(() => new Encoder({ ...cbr, outputRate: 22050, kbps: 192 }), /bitrate/);
+
 // the input must fit the encoder
 {
   const e = new Encoder(cbr);

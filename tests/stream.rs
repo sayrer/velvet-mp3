@@ -165,7 +165,7 @@ fn bad_settings_are_refused() {
     assert_eq!(new(44100, 2, Mode::Abr(321)), Some(Error::Bitrate));
     assert_eq!(new(44100, 2, Mode::Vbr(f32::NAN)), Some(Error::Quality));
     assert_eq!(new(44100, 2, Mode::Vbr(10.0)), Some(Error::Quality));
-    let s = Settings { output_rate: Some(22050), ..Default::default() };
+    let s = Settings { output_rate: Some(22051), ..Default::default() };
     assert_eq!(Encoder::new(44100, 2, &s).err(), Some(Error::SampleRate));
     let mut e = Encoder::new(44100, 2, &Settings::default()).unwrap();
     assert_eq!(e.push(&[&[0.0]], &mut Vec::new()), Err(Error::Channels));
@@ -220,5 +220,27 @@ fn sustained_noise_does_not_get_empty_frames_at_32_kbps() {
             (start..start + 12).any(|b| side[b / 8] & (128 >> (b % 8)) != 0)
         });
         assert!(used, "empty frame at byte {at}");
+    }
+}
+
+#[test]
+fn output_rate_selects_the_layer_three_bitrate_table() {
+    let rate = |mode, output_rate| {
+        Encoder::new(44100, 2, &Settings { mode, output_rate, ..Default::default() }).map(|e| e.sample_rate())
+    };
+    for input in [8000, 16000, 22050, 24000, 44100, 48000] {
+        let s = Settings { mode: Mode::Cbr(8), ..Default::default() };
+        assert_eq!(Encoder::new(input, 2, &s).unwrap().sample_rate(), 8000);
+    }
+    assert_eq!(rate(Mode::Cbr(24), None), Ok(22050));
+    assert_eq!(rate(Mode::Cbr(144), None), Ok(22050));
+    assert_eq!(rate(Mode::Abr(144), None), Ok(44100));
+    assert_eq!(rate(Mode::Abr(15), None), Ok(8000));
+    assert_eq!(rate(Mode::Cbr(8), Some(24000)), Ok(24000));
+    for k in [8, 16, 24, 144] {
+        assert_eq!(rate(Mode::Cbr(k), Some(32000)), Err(Error::Bitrate));
+    }
+    for mode in [Mode::Cbr(12), Mode::Cbr(192), Mode::Abr(7), Mode::Abr(161)] {
+        assert_eq!(rate(mode, Some(16000)), Err(Error::Bitrate));
     }
 }

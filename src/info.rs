@@ -140,12 +140,16 @@ impl Info<'_> {
         const BASIC: usize = 4 + 4 + 4 + 4; // name, flags, frames, bytes
         const SEEK: usize = 100 + 4; // table, quality
         const EXTRA: usize = 36;
-        let size = |kbps: u32| (144_000 * kbps / self.sample_rate) as usize;
+        let size = |kbps: u32| (crate::encoder::frame_factor(self.sample_rate) * kbps / self.sample_rate) as usize;
         let start = 4 + self.side;
         // A CBR stream keeps its bitrate, for players that trust the first frame. Its seek table says nothing new,
         // so it goes when the frame is small.
         let full = start + BASIC + SEEK + EXTRA;
-        let kbps = self.cbr.unwrap_or_else(|| *bitrates.iter().find(|&&k| size(k) >= full + NOTE.len()).unwrap());
+        // Very small LSF frames cannot hold even the basic gapless tag.
+        // Only the metadata frame may need a higher bitrate index.
+        let minimum = if self.cbr.is_some() { start + BASIC + EXTRA } else { full + NOTE.len() };
+        let kbps = self.cbr.filter(|&k| size(k) >= minimum)
+            .unwrap_or_else(|| *bitrates.iter().find(|&&k| size(k) >= minimum).unwrap());
         let seek = size(kbps) >= full;
         let index = bitrates.iter().position(|&k| k == kbps).unwrap() + 1;
 
@@ -175,7 +179,8 @@ impl Info<'_> {
             f.extend(self.quality.to_be_bytes());
         }
         let delay = self.delay - DECODER_DELAY;
-        let padding = if !known { 0 } else { (frames * 1152).saturating_sub(delay as u64 + self.samples).min(4095) as usize };
+        let samples_per_frame = if self.sample_rate < 32000 { 576 } else { 1152 };
+        let padding = if !known { 0 } else { (frames * samples_per_frame).saturating_sub(delay as u64 + self.samples).min(4095) as usize };
         f.extend(NAME);
         f.push(if self.cbr.is_some() { 1 } else if self.abr.is_some() { 2 } else { 4 });
         f.push((self.lowpass / 100.0).min(255.0) as u8);
@@ -189,7 +194,7 @@ impl Info<'_> {
             32001..=44100 => 1,
             _ => 2u8,
         };
-        f.push(source << 6 | if self.side == 17 { 0 } else { 3 << 2 });
+        f.push(source << 6 | if self.header[3] >> 6 == 3 { 0 } else { 3 << 2 });
         f.extend([0; 3]); // gain and preset
         f.extend(stated.to_be_bytes());
         f.extend(self.crc.to_be_bytes());

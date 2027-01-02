@@ -14,9 +14,11 @@ const HELP: &str = "usage: velvetmp3 [options] IN [OUT.mp3]
   name follows from IN.
 
   -V QUALITY   constant quality, 0 (best) to 9.999 (smallest), with sizes like those of LAME; default: 2
-  -b KBPS      constant bitrate: 32 40 48 56 64 80 96 112 128 160 192 224 256 320
-  -a KBPS      average bitrate, 32 to 320
-  -r HZ        sample rate of the output: 32000 44100 48000; default: that of the input where possible
+  -b KBPS      MPEG-1 CBR:   32 40 48 56 64 80 96 112 128 160 192 224 256 320
+               MPEG-2/2.5:   8 16 24 32 40 48 56 64 80 96 112 128 144 160
+  -a KBPS      average bitrate: MPEG-1 32 to 320, MPEG-2/2.5 8 to 160
+  -r HZ        MPEG-1: 32000 44100 48000, MPEG-2: 16000 22050 24000, MPEG-2.5: 8000 11025 12000
+               automatic output uses MPEG-1 when the requested bitrate allows it
   -m           mix stereo down to mono
   -t THREADS   default: the fast processor cores; with -o FOLDER, all of them
   --live       delay the output by about one second instead of six, at a small loss in quality
@@ -214,8 +216,8 @@ fn run() -> Result<()> {
             "-b" => s.mode = Mode::Cbr(number(value())?),
             "-a" => {
                 let kbps = number(value())?;
-                if !(32..=320).contains(&kbps) {
-                    return Err(format!("the average bitrate of -a goes from 32 to 320 kbps: {kbps} is outside"));
+                if !(8..=320).contains(&kbps) {
+                    return Err(format!("the average bitrate of -a goes from 8 to 320 kbps: {kbps} is outside"));
                 }
                 s.mode = Mode::Abr(kbps);
             }

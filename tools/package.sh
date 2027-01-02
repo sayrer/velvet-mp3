@@ -63,7 +63,7 @@ libdir=\${prefix}/lib
 includedir=\${prefix}/include
 
 Name: velvetmp3
-Description: MPEG-1 Layer III encoder
+Description: MPEG-1, MPEG-2 and MPEG-2.5 Layer III encoder
 Version: $version
 Libs: -L\${libdir} -lvelvetmp3
 Libs.private: $private
