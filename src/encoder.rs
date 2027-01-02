@@ -1031,10 +1031,12 @@ fn parallel_near<T: Send>(n: usize, threads: usize, home: impl Fn(usize) -> usiz
         }
         work();
     });
-    let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
-    assert!(done.len() == n, "an item was lost");
-    done.sort_unstable_by_key(|d| d.0);
-    done.into_iter().map(|d| d.1).collect()
+    // Each result goes straight to its place: sorting would move them, and some are large, several times.
+    let mut placed: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    for (i, result) in done.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        placed[i] = Some(result);
+    }
+    placed.into_iter().map(|result| result.expect("an item was lost")).collect()
 }
 
 /// Without the pool the threads do not last, and no item has a home.
