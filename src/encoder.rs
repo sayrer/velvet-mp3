@@ -1868,7 +1868,21 @@ impl Encoder {
     }
 
     /// `get(channel, from, to)` gives the samples `from..to` of a channel.
-    fn push_with<I: Iterator<Item = f32>>(&mut self, len: usize, get: impl Fn(usize, usize, usize) -> I, out: &mut Vec<u8>) {
+    fn push_with<I: Iterator<Item = f32>>(&mut self, len: usize, get: impl Fn(usize, usize, usize) -> I + Send, out: &mut Vec<u8>) {
+        // Input for several chunks goes to the pool as a whole: handing each chunk to it by itself wakes one of
+        // its threads and puts this one to sleep every time.
+        #[cfg(feature = "rayon")]
+        if len >= 1152 * self.chunk {
+            if let Some(pool) = self.pool.take() {
+                pool.install(|| self.push_pieces(len, get, out));
+                self.pool = Some(pool);
+                return;
+            }
+        }
+        self.push_pieces(len, get, out)
+    }
+
+    fn push_pieces<I: Iterator<Item = f32>>(&mut self, len: usize, get: impl Fn(usize, usize, usize) -> I, out: &mut Vec<u8>) {
         self.start(out);
         let mut from = 0;
         while from < len {
