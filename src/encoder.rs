@@ -702,6 +702,34 @@ impl Shared {
         self.analyze_finish(sets, blocks, keep, vbr_price, lowest)
     }
 
+    /// A frame at the price of a constant quality, or above it if it needs more than `most` bytes, and its bits.
+    #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+    fn quality_frame(&self, a: &Analysis, price: f32, most: usize) -> (Level, Vec<u8>) {
+        let short = a.blocks.iter().filter(|&&b| b == Block::Short).count();
+        let base_p = price * self.tables.shape.vbr_short.p_pow(0.5 * short as f32);
+        let (mut p, mut step) = (base_p, 1.1);
+        let mut first = true;
+        loop {
+            if !first && p < DEAR {
+                let draft = self.level(a, p, false);
+                if draft.point.bytes > most + 32 || !draft.point.distortion.is_finite() {
+                    p = if p < 1e6 * base_p { p * step } else { DEAR };
+                    step *= 1.05;
+                    continue;
+                }
+            }
+            first = false;
+            let l = self.level(a, p, true);
+            if l.point.bytes <= most && l.point.distortion.is_finite() || p >= DEAR {
+                let mut w = BitWriter::with_capacity(l.point.bytes + 8);
+                self.write(a, &l, &mut w);
+                return (l, w.bytes);
+            }
+            p = if p < 1e6 * base_p { p * step } else { DEAR };
+            step *= 1.05;
+        }
+    }
+
     /// A frame at a price per bit. Without `full` a draft that is a few percent worse.
     fn level(&self, a: &Analysis, price: f32, full: bool) -> Level {
         // the nearest level knows the stereo mode
@@ -1531,8 +1559,6 @@ pub struct Encoder {
     /// The threads, kept from chunk to chunk: starting them each time cost more than the work of a small chunk.
     #[cfg(feature = "rayon")]
     pool: Option<rayon::ThreadPool>,
-    /// The main data of the chunk's frames, where `variable` has written it already.
-    bodies: Vec<Vec<u8>>,
     /// Memory of `allocate`.
     rows: Vec<f32>,
     /// What the last chunk needs no more. With several threads it is freed beside the next chunk's work: each
@@ -1684,7 +1710,6 @@ impl Encoder {
             threads,
             #[cfg(feature = "rayon")]
             pool,
-            bodies: Vec::new(),
             rows: Vec::new(),
             old: (Vec::new(), Vec::new()),
             sample_rate,
@@ -2146,7 +2171,12 @@ impl Encoder {
         let (shared, lowest) = (&self.shared, self.lowest);
         #[cfg(all(feature = "apple", target_vendor = "apple"))]
         let input = &self.input;
-        if !psy.is_empty() {
+        // With a constant quality a frame is analysed and coded in one go, below.
+        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+        let in_one_go = self.average.is_none() && matches!(self.mode, Mode::Vbr(_));
+        #[cfg(all(feature = "apple", target_vendor = "apple"))]
+        let in_one_go = false;
+        if !psy.is_empty() && !in_one_go {
             let n_gr = 2 * psy.len() + 1;
             #[cfg(all(feature = "apple", target_vendor = "apple"))]
             let f0 = first + have;
@@ -2309,9 +2339,16 @@ impl Encoder {
                 self.ahead.extend(analyses);
             }
         }
-        self.psy.extend(psy);
-        self.surge.extend(surges);
 
+        // What one go needs of the new frames; otherwise they are done with here.
+        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+        let new = if in_one_go {
+            (psy, surges, subbands)
+        } else {
+            self.psy.extend(psy);
+            self.surge.extend(surges);
+            (Vec::new(), Vec::new(), subbands)
+        };
         // While this chunk is decided, which is partly the work of one thread, the others hear the next one, where
         // the input is there already. The model goes through the same frames in the same order as without this.
         #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
@@ -2336,7 +2373,7 @@ impl Encoder {
                 let mut before = self.before;
                 let (decided, (psy, subbands, surges, prepped)) = both(
                     threads,
-                    || self.decide(chunk, known),
+                    || if in_one_go { self.decide_in_one_go(chunk, known, &new) } else { self.decide(chunk, known) },
                     || {
                         let (psy, subbands) = Self::hear(&shared, &model, &input, threads, &spaces, &mut listener, &mut windows, f0, n, Default::default());
                         if !prepare {
@@ -2361,9 +2398,20 @@ impl Encoder {
             }
             #[cfg(all(feature = "apple", target_vendor = "apple"))]
             unreachable!()
+        } else if in_one_go {
+            #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+            {
+                self.decide_in_one_go(chunk, known, &new)
+            }
+            #[cfg(all(feature = "apple", target_vendor = "apple"))]
+            unreachable!()
         } else {
             self.decide(chunk, known)
         };
+        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+        let (psy, surges) = (new.0, new.1);
+        self.psy.extend(psy);
+        self.surge.extend(surges);
         let mut bytes = 0;
         for (i, (body, l)) in bodies.iter_mut().zip(&mut levels).enumerate() {
             bytes += self.place(i, body, l);
@@ -2418,16 +2466,47 @@ impl Encoder {
             Mode::Cbr(kbps) => self.constant(kbps, chunk, known),
             _ => self.variable(chunk, known),
         };
-        let written = core::mem::take(&mut self.bodies);
-        let bodies = if written.len() == chunk && chunk > 0 {
-            written
-        } else {
-            parallel(chunk, self.threads, |i| {
-                let mut w = BitWriter::with_capacity(levels[i].point.bytes + 8);
-                self.shared.write(&self.ahead[i], &levels[i], &mut w);
-                w.bytes
+        let bodies = parallel(chunk, self.threads, |i| {
+            let mut w = BitWriter::with_capacity(levels[i].point.bytes + 8);
+            self.shared.write(&self.ahead[i], &levels[i], &mut w);
+            w.bytes
+        });
+        (levels, bodies)
+    }
+
+    /// `decide` for a constant quality, where a frame needs nothing of the others: each of the `new` frames is
+    /// analysed, and each frame of the chunk coded, by the same thread in one go. What it made for the analysis
+    /// is then still in the cache of its core, not in that of another.
+    #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+    fn decide_in_one_go(&mut self, chunk: usize, known: usize, new: &(Vec<Frame>, Vec<Surge>, Vec<Subbands>)) -> (Vec<Level>, Vec<Vec<u8>>) {
+        let (psy, surges, subbands) = new;
+        let old = core::mem::take(&mut self.old);
+        let (shared, ahead, threads) = (&self.shared, &self.ahead, self.threads);
+        let have = ahead.len();
+        debug_assert!(have + psy.len() == known.max(have));
+        let (most, price) = (self.room(320, false), shared.prices[0]);
+        let (lowest, abr_steady) = (self.lowest, self.abr_steady);
+        let (n_gr, channels) = (2 * psy.len() + 1, shared.channels);
+        let frames = || {
+            parallel(have + psy.len(), threads, |f| {
+                let new = (f >= have).then(|| {
+                    let i = f - have;
+                    let sb = [&subbands[2 * i..2 * i + 3], &subbands[(channels - 1) * n_gr + 2 * i..(channels - 1) * n_gr + 2 * i + 3]];
+                    shared.analyze(&sb[..channels], &psy[i], &surges[i], lowest, abr_steady, false)
+                });
+                let coded = (f < chunk).then(|| shared.quality_frame(new.as_ref().unwrap_or_else(|| &ahead[f]), price, most));
+                (new, coded)
             })
         };
+        let (found, ()) = both(threads, frames, move || drop(old));
+        let (mut levels, mut bodies) = (Vec::with_capacity(chunk), Vec::with_capacity(chunk));
+        for (new, coded) in found {
+            self.ahead.extend(new);
+            if let Some((level, body)) = coded {
+                levels.push(level);
+                bodies.push(body);
+            }
+        }
         (levels, bodies)
     }
 
@@ -2520,9 +2599,9 @@ impl Encoder {
     fn variable(&mut self, chunk: usize, known: usize) -> Vec<Level> {
         let most = self.room(320, false);
         if self.average.is_none() {
-            let price = self.shared.prices[0];
             #[cfg(all(feature = "apple", target_vendor = "apple"))]
             {
+                let price = self.shared.prices[0];
                 let mut levels: Vec<Level> = {
                     let (shared, ahead, threads) = (&self.shared, &self.ahead, self.threads);
                     let batch: Vec<(&Analysis, f32)> = (0..chunk)
@@ -2594,40 +2673,7 @@ impl Encoder {
                 return levels;
             }
             #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
-            {
-                let (shared, ahead, threads) = (&self.shared, &self.ahead, self.threads);
-                // The level is final here, so its bits are written at once: a start of the threads only for
-                // that costs more than the writing.
-                let (levels, bodies) = parallel(chunk, threads, |i| {
-                    let short = ahead[i].blocks.iter().filter(|&&b| b == Block::Short).count();
-                    let base_p = price * shared.tables.shape.vbr_short.p_pow(0.5 * short as f32);
-                    let (mut p, mut step) = (base_p, 1.1);
-                    let mut first = true;
-                    loop {
-                        if !first && p < DEAR {
-                            let draft = shared.level(&ahead[i], p, false);
-                            if draft.point.bytes > most + 32 || !draft.point.distortion.is_finite() {
-                                p = if p < 1e6 * base_p { p * step } else { DEAR };
-                                step *= 1.05;
-                                continue;
-                            }
-                        }
-                        first = false;
-                        let l = shared.level(&ahead[i], p, true);
-                        if l.point.bytes <= most && l.point.distortion.is_finite() || p >= DEAR {
-                            let mut w = BitWriter::with_capacity(l.point.bytes + 8);
-                            shared.write(&ahead[i], &l, &mut w);
-                            return (l, w.bytes);
-                        }
-                        p = if p < 1e6 * base_p { p * step } else { DEAR };
-                        step *= 1.05;
-                    }
-                })
-                .into_iter()
-                .unzip();
-                self.bodies = bodies;
-                return levels;
-            }
+            unreachable!("a constant quality is decided by `decide_in_one_go`");
         }
         // Frames were analysed from `lowest` on, which the chunks before chose. Where the price may come near it,
         // as after a change to sound that is easier to code, they are analysed from the start: cut short, they got
