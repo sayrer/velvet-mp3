@@ -67,9 +67,10 @@ fn add8(a: &[f32; 8], b: &[f32; 8], out: &mut [f32; 8]) {
     scalar_fallback(a, b, out);
 }
 
-/// Two steps that stay inside the processor's registers, each in two forms: Miri (of late 2025) does not know the
-/// instructions, so under it they go through memory and plain Rust. No pointer is involved in the fast form, so
-/// Miri misses nothing, and the tests compare the fast form with the fallbacks on a real processor.
+/// Steps that stay inside the processor's registers. Three of them have two forms: Miri (of late 2025) does not
+/// know the instruction, so under it that one instruction goes through memory and plain Rust. No pointer is
+/// involved in what Miri does not run, so it misses nothing, and the tests compare the fast form with the
+/// fallbacks on a real processor.
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use core::arch::aarch64::*;
@@ -89,6 +90,59 @@ mod neon {
             }
         }
         out
+    }
+
+    /// `table[index & 15]` for each of the four lanes, in one instruction instead of four loads.
+    #[inline(always)]
+    pub fn pick(table: &[f32; 16], index: uint32x4_t) -> float32x4_t {
+        // SAFETY: the loads are of 16 bytes at offsets 0, 16, 32 and 48 of a table of 64 bytes. Under Miri the
+        // stores are of 16 bytes at the same offsets of an array of 64, and of 16 into arrays of 16. None asks
+        // for alignment.
+        unsafe {
+            let bytes = table.as_ptr().cast::<u8>();
+            let table = uint8x16x4_t(vld1q_u8(bytes), vld1q_u8(bytes.add(16)), vld1q_u8(bytes.add(32)), vld1q_u8(bytes.add(48)));
+            // the four bytes of entry i are 4 * i + 0, 1, 2, 3, in the order of the memory
+            let first = vmulq_u32(vandq_u32(index, vdupq_n_u32(15)), vdupq_n_u32(0x0404_0404));
+            let each = vreinterpretq_u8_u32(vaddq_u32(first, vdupq_n_u32(u32::from_ne_bytes([0, 1, 2, 3]))));
+            if cfg!(miri) {
+                // only the lookup itself goes through memory: Miri still sees the loads above
+                let (mut all, mut which, mut found) = ([0u8; 64], [0u8; 16], [0u8; 16]);
+                for (k, part) in [table.0, table.1, table.2, table.3].into_iter().enumerate() {
+                    vst1q_u8(all.as_mut_ptr().add(16 * k), part);
+                }
+                vst1q_u8(which.as_mut_ptr(), each);
+                for (f, w) in found.iter_mut().zip(which) {
+                    *f = all[w as usize];
+                }
+                vreinterpretq_f32_u8(vld1q_u8(found.as_ptr()))
+            } else {
+                vreinterpretq_f32_u8(vqtbl4q_u8(table, each))
+            }
+        }
+    }
+
+    /// The four lanes as whole numbers, like `whole`, still in a register.
+    #[inline(always)]
+    pub fn whole_lanes(x: float32x4_t) -> uint32x4_t {
+        // SAFETY: the load is of four values from an array of four, and asks for no alignment.
+        unsafe {
+            if cfg!(miri) {
+                vld1q_u32(whole(x).as_ptr())
+            } else {
+                vcvtq_u32_f32(x)
+            }
+        }
+    }
+
+    /// `(a << 4 | b, c << 4 | d)` of lanes `a, b, c, d` below 16.
+    #[inline(always)]
+    pub fn pairs(x: uint32x4_t) -> (usize, usize) {
+        // SAFETY: no memory is touched. NEON is part of every arm64 target.
+        unsafe {
+            // each lane beside its neighbour: the even lanes then hold the pairs
+            let both = vorrq_u32(vshlq_n_u32::<4>(x), vrev64q_u32(x));
+            (vgetq_lane_u32::<0>(both) as usize, vgetq_lane_u32::<2>(both) as usize)
+        }
     }
 
     /// The sum of the four lanes.
@@ -177,14 +231,15 @@ pub(crate) fn small(abs_x: &[f32], root: &[f32], inv: f32, round: f32, step: f32
         unsafe {
             let (inv, round, step) = (vdupq_n_f32(inv), vdupq_n_f32(round), vdupq_n_f32(step));
             let (mut n, mut l) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+            let low = vdupq_n_u32(15);
             for (ax, r) in abs_x.chunks_exact(4).zip(root.chunks_exact(4)) {
-                let c = neon::whole(vaddq_f32(vmulq_f32(vld1q_f32(r.as_ptr()), inv), round)).map(|c| (c & 15) as usize);
-                let size = [power[c[0]], power[c[1]], power[c[2]], power[c[3]]];
-                let y = vmulq_f32(vld1q_f32(size.as_ptr()), step);
+                let c = vandq_u32(neon::whole_lanes(vaddq_f32(vmulq_f32(vld1q_f32(r.as_ptr()), inv), round)), low);
+                let y = vmulq_f32(neon::pick(power, c), step);
                 let d = vsubq_f32(vld1q_f32(ax.as_ptr()), y);
                 n = vaddq_f32(vmulq_f32(d, d), n);
                 l = vaddq_f32(vmulq_f32(y, y), l);
-                bits += pair_bits[(c[0] << 4) | c[1]] as u32 + pair_bits[(c[2] << 4) | c[3]] as u32;
+                let (first, second) = neon::pairs(c);
+                bits += pair_bits[first & 255] as u32 + pair_bits[second & 255] as u32;
             }
             vst1q_f32(noise.as_mut_ptr(), n);
             vst1q_f32(left.as_mut_ptr(), l);

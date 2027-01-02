@@ -393,7 +393,16 @@ fn encode(input: &Path, output: &Path, o: &Options) -> Result<()> {
     let (mut pcm, mut out) = (Vec::new(), Vec::new());
     let mut frames = 0u64;
     let mut shown = start;
-    let (block, width) = (if s.live { 4096 } else { 1 << 18 }, if mono { 1 } else { audio.channels });
+    // With several threads the encoder hears the chunk after the one it decides, if it has that much already:
+    // a block of several chunks gives it that. One thread gains nothing by it.
+    let block = if s.live {
+        4096
+    } else if s.threads > 1 {
+        1 << 20
+    } else {
+        1 << 18
+    };
+    let width = if mono { 1 } else { audio.channels };
     let mut read = move |pcm: &mut Vec<f32>| -> Result<()> {
         audio.read(block, pcm).map_err(|e| format!("{}: {e}", input.display()))?;
         if mono {

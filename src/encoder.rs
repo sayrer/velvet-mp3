@@ -217,6 +217,24 @@ struct Level {
 /// Weight of each long band in both granules of a frame.
 type Surge = [[f32; 22]; 2];
 
+/// What is known of the frames of the next chunk before its turn.
+#[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+struct Heard {
+    /// The first of the frames, counted from the start of the stream, and their number.
+    from: u64,
+    frames: usize,
+    psy: Vec<Frame>,
+    /// Empty where `prepped` has what comes of them.
+    subbands: Vec<Subbands>,
+    /// For a constant bitrate: the surges, and what `analyze` can do before it knows `lowest`.
+    surges: Vec<Surge>,
+    prepped: Option<Vec<Prep>>,
+}
+
+/// What `Shared::analyze_prep` finds of a frame: its granules as L/R and as M/S, its blocks, which of the two
+/// sets to keep, and the price of VBR.
+type Prep = (Vec<Vec<Granule>>, [Block; 2], [bool; 2], Option<f32>);
+
 /// What the model says about a frame.
 struct Frame {
     gr: [model::Granule; 2],
@@ -662,7 +680,11 @@ impl Shared {
     /// `sb`: precomputed subband samples `[channel][0..3]` for granules `2*f..=2*f+2`.
     /// `lowest`: first level that is worth a look.
     fn analyze(&self, sb: &[&[Subbands]], psy: &Frame, surge: &Surge, lowest: usize, abr_steady: bool, is_cbr: bool) -> Analysis {
-        let (mut sets, blocks, keep, vbr_price) = self.analyze_prep(sb, psy, surge);
+        self.analyze_rest(self.analyze_prep(sb, psy, surge), lowest, abr_steady, is_cbr)
+    }
+
+    /// The part of `analyze` that depends on `lowest`, which the chunk before sets.
+    fn analyze_rest(&self, (mut sets, blocks, keep, vbr_price): Prep, lowest: usize, abr_steady: bool, is_cbr: bool) -> Analysis {
         // Levels that are measured step by step; the curves are coarser above. CBR stays close to `lowest`, and so does ABR
         // once its price is known. Before that the price may be far up.
         let hi_span = if abr_steady {
@@ -678,6 +700,34 @@ impl Shared {
             set.iter_mut().for_each(|g| g.measure(self.prices[lowest] * refine, vbr_price, hi_price));
         }
         self.analyze_finish(sets, blocks, keep, vbr_price, lowest)
+    }
+
+    /// A frame at the price of a constant quality, or above it if it needs more than `most` bytes, and its bits.
+    #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+    fn quality_frame(&self, a: &Analysis, price: f32, most: usize) -> (Level, Vec<u8>) {
+        let short = a.blocks.iter().filter(|&&b| b == Block::Short).count();
+        let base_p = price * self.tables.shape.vbr_short.p_pow(0.5 * short as f32);
+        let (mut p, mut step) = (base_p, 1.1);
+        let mut first = true;
+        loop {
+            if !first && p < DEAR {
+                let draft = self.level(a, p, false);
+                if draft.point.bytes > most + 32 || !draft.point.distortion.is_finite() {
+                    p = if p < 1e6 * base_p { p * step } else { DEAR };
+                    step *= 1.05;
+                    continue;
+                }
+            }
+            first = false;
+            let l = self.level(a, p, true);
+            if l.point.bytes <= most && l.point.distortion.is_finite() || p >= DEAR {
+                let mut w = BitWriter::with_capacity(l.point.bytes + 8);
+                self.write(a, &l, &mut w);
+                return (l, w.bytes);
+            }
+            p = if p < 1e6 * base_p { p * step } else { DEAR };
+            step *= 1.05;
+        }
     }
 
     /// A frame at a price per bit. Without `full` a draft that is a few percent worse.
@@ -945,6 +995,56 @@ fn parallel<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync + S
     (0..n).into_par_iter().map(f).collect()
 }
 
+/// `parallel` for work on frames that comes back: `home(i)` says whose item `i` is, and the thread of the pool
+/// with that number (modulo their count) does it, if it gets to it before the others are done with theirs and
+/// help. So what a thread made for a frame in one step is in the cache of its core for the next.
+#[cfg(feature = "rayon")]
+fn parallel_near<T: Send>(n: usize, threads: usize, home: impl Fn(usize) -> usize + Sync + Send, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    // Outside of a pool there is nothing to ask for its size: that would start the pool that all of rayon shares.
+    if threads <= 1 || n <= 1 || rayon::current_thread_index().is_none() {
+        return (0..n).map(f).collect();
+    }
+    let pool = rayon::current_num_threads();
+    let mut lists: Vec<Vec<usize>> = (0..pool).map(|_| Vec::with_capacity(2 * n / pool + 1)).collect();
+    for i in 0..n {
+        lists[home(i) % pool].push(i);
+    }
+    let taken: Vec<AtomicUsize> = (0..pool).map(|_| AtomicUsize::new(0)).collect();
+    let done: std::sync::Mutex<Vec<(usize, T)>> = std::sync::Mutex::new(Vec::with_capacity(n));
+    let work = || {
+        let me = rayon::current_thread_index().unwrap_or(0);
+        let mut mine = Vec::new();
+        for k in 0..pool {
+            let list = (me + k) % pool;
+            while let Some(&i) = lists[list].get(taken[list].fetch_add(1, Ordering::Relaxed)) {
+                mine.push((i, f(i)));
+            }
+        }
+        if let Ok(mut done) = done.lock() {
+            done.append(&mut mine);
+        }
+    };
+    rayon::scope(|s| {
+        for _ in 1..pool.min(n) {
+            s.spawn(|_| work());
+        }
+        work();
+    });
+    // Each result goes straight to its place: sorting would move them, and some are large, several times.
+    let mut placed: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    for (i, result) in done.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        placed[i] = Some(result);
+    }
+    placed.into_iter().map(|result| result.expect("an item was lost")).collect()
+}
+
+/// Without the pool the threads do not last, and no item has a home.
+#[cfg(not(feature = "rayon"))]
+fn parallel_near<T: Send>(n: usize, threads: usize, _home: impl Fn(usize) -> usize + Sync, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    parallel(n, threads, f)
+}
+
 /// The same without the feature `rayon`: threads that are started for each call, which costs more.
 #[cfg(all(feature = "std", not(feature = "rayon")))]
 fn parallel<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
@@ -978,6 +1078,88 @@ fn parallel<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) ->
 #[cfg(not(feature = "std"))]
 fn parallel<T: Send>(n: usize, _threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     (0..n).map(f).collect()
+}
+
+/// A workspace for each thread of the pool, made at its first use and kept: it stays in the cache of its core.
+#[cfg(feature = "rayon")]
+#[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+struct Spaces<S>(Vec<std::sync::Mutex<Option<S>>>);
+
+#[cfg(not(feature = "rayon"))]
+struct Spaces<S>(core::marker::PhantomData<fn() -> S>);
+
+impl<S> Spaces<S> {
+    #[cfg(feature = "rayon")]
+    fn new(threads: usize) -> Self {
+        Spaces((0..threads).map(|_| std::sync::Mutex::new(None)).collect())
+    }
+
+    #[cfg(not(feature = "rayon"))]
+    fn new(_threads: usize) -> Self {
+        Spaces(core::marker::PhantomData)
+    }
+}
+
+/// `parallel` with a workspace for each item: that of the thread it runs on. `f` must not depend on what an
+/// earlier item left in it.
+#[cfg(feature = "rayon")]
+#[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+fn parallel_with<S: Send, T: Send>(n: usize, threads: usize, spaces: &Spaces<S>, make: impl Fn() -> S + Sync + Send, f: impl Fn(&mut S, usize) -> T + Sync + Send) -> Vec<T> {
+    if threads <= 1 || n <= 1 || rayon::current_thread_index().is_none() {
+        let mut space = make();
+        return (0..n).map(|i| f(&mut space, i)).collect();
+    }
+    parallel(n, threads, |i| {
+        // Nobody else locks the place of this thread; it is taken only if `f` came back here through the pool.
+        let own = rayon::current_thread_index().and_then(|t| spaces.0.get(t)).and_then(|m| m.try_lock().ok());
+        match own {
+            Some(mut space) => f(space.get_or_insert_with(&make), i),
+            None => f(&mut make(), i),
+        }
+    })
+}
+
+/// Without the pool the threads do not last, and each item makes its own.
+#[cfg(not(feature = "rayon"))]
+#[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+fn parallel_with<S, T: Send>(n: usize, threads: usize, _spaces: &Spaces<S>, make: impl Fn() -> S + Sync, f: impl Fn(&mut S, usize) -> T + Sync) -> Vec<T> {
+    if threads <= 1 || n <= 1 {
+        let mut space = make();
+        return (0..n).map(|i| f(&mut space, i)).collect();
+    }
+    parallel(n, threads, |i| f(&mut make(), i))
+}
+
+/// A value that one of the items of `parallel` takes away.
+#[cfg(feature = "std")]
+#[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+struct Lent<T>(std::sync::Mutex<Option<T>>);
+
+#[cfg(feature = "std")]
+#[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+impl<T> Lent<T> {
+    fn new(value: Option<T>) -> Self {
+        Lent(std::sync::Mutex::new(value))
+    }
+
+    fn take(&self) -> Option<T> {
+        self.0.lock().ok()?.take()
+    }
+}
+
+/// Without the standard library nothing is prepared ahead of time, and this holds nothing.
+#[cfg(not(feature = "std"))]
+struct Lent<T>(core::marker::PhantomData<fn() -> T>);
+
+#[cfg(not(feature = "std"))]
+impl<T> Lent<T> {
+    fn new(_: Option<T>) -> Self {
+        Lent(core::marker::PhantomData)
+    }
+
+    fn take(&self) -> Option<T> {
+        None
+    }
 }
 
 /// `a` and `b` at the same time, where there is a pool.
@@ -1018,12 +1200,15 @@ fn combinations(tried: &[Level], center: usize, points: &mut Vec<Point>) -> Vec<
     }
     // At most 3^4 new points plus LEVELS originals. The allocator stores
     // its back pointers in bytes.
+    // room for all of them at once: growing step by step was a third of the time here
+    let mut partial: Vec<(usize, f32, [usize; 4])> = Vec::with_capacity(81);
+    let mut next = Vec::with_capacity(81);
     for ms in [false, true] {
         if near.iter().filter(|&&i| tried[i].ms == ms).count() < 2 {
             continue;
         }
-        let mut partial = vec![(0usize, 0.0f32, [0usize; 4])];
-        let mut next = Vec::new();
+        partial.clear();
+        partial.push((0usize, 0.0f32, [0usize; 4]));
         for k in 0..parts {
             next.clear();
             for &i in &near {
@@ -1048,7 +1233,7 @@ fn combinations(tried: &[Level], center: usize, points: &mut Vec<Point>) -> Vec<
             });
             core::mem::swap(&mut partial, &mut next);
         }
-        for (bits, distortion, path) in partial {
+        for &(bits, distortion, path) in &partial {
             let bytes = bits.div_ceil(8);
             if points.iter().any(|p| p.bytes <= bytes && p.distortion <= distortion) {
                 continue;
@@ -1424,8 +1609,6 @@ pub struct Encoder {
     /// The threads, kept from chunk to chunk: starting them each time cost more than the work of a small chunk.
     #[cfg(feature = "rayon")]
     pool: Option<rayon::ThreadPool>,
-    /// The main data of the chunk's frames, where `variable` has written it already.
-    bodies: Vec<Vec<u8>>,
     /// Memory of `allocate`.
     rows: Vec<f32>,
     /// What the last chunk needs no more. With several threads it is freed beside the next chunk's work: each
@@ -1437,11 +1620,17 @@ pub struct Encoder {
     /// Frames decided together, and frames looked at beyond those.
     chunk: usize,
     look: usize,
-    shared: Shared,
-    model: Model,
+    shared: Arc<Shared>,
+    model: Arc<Model>,
     listener: model::State,
     /// Short windows of the last granule that was analysed, and of the one after it.
     windows: Vec<Windows>,
+    /// What was found of the chunk after this one, while this one was decided.
+    #[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+    heard: Option<Heard>,
+    /// Workspaces of the model, kept from chunk to chunk.
+    #[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+    spaces: Spaces<alloc::boxed::Box<PsyScratch>>,
     convert: Option<Resampler>,
     input: Input,
     /// Samples of the input, after conversion.
@@ -1571,7 +1760,6 @@ impl Encoder {
             threads,
             #[cfg(feature = "rayon")]
             pool,
-            bodies: Vec::new(),
             rows: Vec::new(),
             old: (Vec::new(), Vec::new()),
             sample_rate,
@@ -1579,10 +1767,12 @@ impl Encoder {
             side: if channels == 2 { 32 } else { 17 },
             chunk,
             look,
-            shared,
-            model,
+            shared: Arc::new(shared),
+            model: Arc::new(model),
             listener: Default::default(),
             windows: Vec::new(),
+            heard: None,
+            spaces: Spaces::new(threads),
             convert: (sample_rate != input_rate).then(|| Resampler::new(input_rate, sample_rate, channels)),
             input: Input { pcm: vec![vec![0.0; FRONT + LEAD]; channels], start: 0 },
             samples: 0,
@@ -1680,7 +1870,21 @@ impl Encoder {
     }
 
     /// `get(channel, from, to)` gives the samples `from..to` of a channel.
-    fn push_with<I: Iterator<Item = f32>>(&mut self, len: usize, get: impl Fn(usize, usize, usize) -> I, out: &mut Vec<u8>) {
+    fn push_with<I: Iterator<Item = f32>>(&mut self, len: usize, get: impl Fn(usize, usize, usize) -> I + Send, out: &mut Vec<u8>) {
+        // Input for several chunks goes to the pool as a whole: handing each chunk to it by itself wakes one of
+        // its threads and puts this one to sleep every time.
+        #[cfg(feature = "rayon")]
+        if len >= 1152 * self.chunk {
+            if let Some(pool) = self.pool.take() {
+                pool.install(|| self.push_pieces(len, get, out));
+                self.pool = Some(pool);
+                return;
+            }
+        }
+        self.push_pieces(len, get, out)
+    }
+
+    fn push_pieces<I: Iterator<Item = f32>>(&mut self, len: usize, get: impl Fn(usize, usize, usize) -> I, out: &mut Vec<u8>) {
         self.start(out);
         let mut from = 0;
         while from < len {
@@ -1699,7 +1903,10 @@ impl Encoder {
             }
             self.samples += (self.input.end() - before) as u64;
             from = to;
-            while self.input.end() >= CENTRE + 1152 * (self.first + self.chunk + self.look - 1) + NEED {
+            // With several threads a chunk waits for the next piece where there is one, so that the chunk after
+            // it can be heard beside it. All that the input allows is still encoded before this returns.
+            let enough = |e: &Self, chunks: usize| e.input.end() >= CENTRE + 1152 * (e.first + chunks * e.chunk + e.look - 1) + NEED;
+            while enough(self, 1) && (from >= len || self.threads <= 1 || enough(self, 2)) {
                 self.advance_pooled(self.chunk + self.look, false, out);
             }
         }
@@ -1918,7 +2125,7 @@ impl Encoder {
     /// can run beside it.
     #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
     #[allow(clippy::too_many_arguments)]
-    fn listen(model: &Model, input: &Input, stereo: bool, threads: usize, listener: &mut model::State, windows: &mut Vec<model::Windows>, f: usize, n: usize) -> Vec<Frame> {
+    fn listen(model: &Model, input: &Input, stereo: bool, threads: usize, spaces: &Spaces<alloc::boxed::Box<PsyScratch>>, listener: &mut model::State, windows: &mut Vec<model::Windows>, f: usize, n: usize) -> Vec<Frame> {
         let slice = |ch: usize, g: usize, reach: (usize, usize)| -> &[f32] {
             input.at(ch, CENTRE + 1152 * f + 576 * g - 576 - reach.0, reach.0 + reach.1)
         };
@@ -1959,45 +2166,20 @@ impl Encoder {
             windows.push(short_one(0, need_exact[0], false, &mut scratch));
             windows.push(short_one(1, need_exact[1], false, &mut scratch));
         }
-        if threads <= 1 {
-            let mut scratch = PsyScratch::default();
-            for i in 0..2 * n {
-                windows.push(short_one(i + 2, need_exact[i + 2], attacks[i + 2], &mut scratch));
-            }
-        } else {
-            windows.extend(parallel(2 * n, threads, |i| {
-                let mut scratch = PsyScratch::default();
-                short_one(i + 2, need_exact[i + 2], attacks[i + 2], &mut scratch)
-            }));
-        }
+        // A workspace is 74 kB of zeros to make: they are kept from chunk to chunk, one for each thread.
+        let scratch = || alloc::boxed::Box::new(PsyScratch::default());
+        windows.extend(parallel_with(2 * n, threads, spaces, scratch, |scratch, i| short_one(i + 2, need_exact[i + 2], attacks[i + 2], scratch)));
         let w = &windows;
-        let mut granules = if threads <= 1 {
-            let mut scratch = PsyScratch::default();
-            (0..2 * n)
-                .map(|i| {
-                    model.granule(
-                        slice(0, i + 1, model::LONG_REACH),
-                        stereo.then(|| slice(1, i + 1, model::LONG_REACH)),
-                        [&w[i], &w[i + 1], &w[i + 2]],
-                        blocks[i / 2][i % 2] == Block::Short,
-                        &mut scratch,
-                    )
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-        } else {
-            parallel(2 * n, threads, |i| {
-                let mut scratch = PsyScratch::default();
-                model.granule(
-                    slice(0, i + 1, model::LONG_REACH),
-                    stereo.then(|| slice(1, i + 1, model::LONG_REACH)),
-                    [&w[i], &w[i + 1], &w[i + 2]],
-                    blocks[i / 2][i % 2] == Block::Short,
-                    &mut scratch,
-                )
-            })
-            .into_iter()
-        };
+        let mut granules = parallel_with(2 * n, threads, spaces, scratch, |scratch, i| {
+            model.granule(
+                slice(0, i + 1, model::LONG_REACH),
+                stereo.then(|| slice(1, i + 1, model::LONG_REACH)),
+                [&w[i], &w[i + 1], &w[i + 2]],
+                blocks[i / 2][i % 2] == Block::Short,
+                scratch,
+            )
+        })
+        .into_iter();
         let frames = (0..n)
             .map(|i| {
                 let gr = [granules.next().unwrap(), granules.next().unwrap()];
@@ -2028,39 +2210,37 @@ impl Encoder {
         let have = self.ahead.len();
         #[cfg(all(feature = "apple", target_vendor = "apple"))]
         let (psy, pending_fb) = self.listen(first + have, known - have);
-        // The filterbank needs only the input, so it runs beside the model: each start of the threads costs time.
         #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
-        let (psy, subbands) = {
-            let (shared, model, input, threads) = (&self.shared, &self.model, &self.input, self.threads);
-            let (listener, windows) = (&mut self.listener, &mut self.windows);
+        let (psy, subbands, surges, mut prepped) = {
             let (f0, n) = (first + have, known - have);
-            let n_gr = if n == 0 { 0 } else { 2 * n + 1 };
             let old = core::mem::take(&mut self.old);
-            let (psy, (subbands, ())) = both(
-                threads,
-                || Self::listen(model, input, shared.channels == 2, threads, listener, windows, f0, n),
-                || {
-                    both(
-                        threads,
-                        || {
-                            parallel(n_gr * shared.channels, threads, |k| {
-                                let (ch, g) = (k / n_gr, k % n_gr);
-                                let mut s = [[0.0f32; 18]; 32];
-                                shared.bank.subbands(input.at(ch, BASE + (2 * f0 + g) * LINES, LINES + 480), &mut s);
-                                s
-                            })
-                        },
-                        move || drop(old),
-                    )
-                },
-            );
-            (psy, subbands)
+            match self.heard.take() {
+                Some(Heard { from, frames, psy, subbands, surges, prepped }) => {
+                    // The model has gone on from there, so nothing else can be right.
+                    assert!(from == self.origin + f0 as u64 && frames == n, "heard other frames than the chunk needs");
+                    self.old = old; // freed beside the analysis
+                    let surges = if prepped.is_some() { surges } else { self.shared.surges(&mut self.before, &psy) };
+                    (psy, subbands, surges, prepped)
+                }
+                None => {
+                    let (listener, windows) = (&mut self.listener, &mut self.windows);
+                    let (psy, subbands) = Self::hear(&self.shared, &self.model, &self.input, self.threads, &self.spaces, listener, windows, f0, n, old);
+                    let surges = self.shared.surges(&mut self.before, &psy);
+                    (psy, subbands, surges, None)
+                }
+            }
         };
+        #[cfg(all(feature = "apple", target_vendor = "apple"))]
         let surges = self.shared.surges(&mut self.before, &psy);
         let (shared, lowest) = (&self.shared, self.lowest);
         #[cfg(all(feature = "apple", target_vendor = "apple"))]
         let input = &self.input;
-        if !psy.is_empty() {
+        // With a constant quality a frame is analysed and coded in one go, below.
+        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+        let in_one_go = self.average.is_none() && matches!(self.mode, Mode::Vbr(_));
+        #[cfg(all(feature = "apple", target_vendor = "apple"))]
+        let in_one_go = false;
+        if !psy.is_empty() && !in_one_go {
             let n_gr = 2 * psy.len() + 1;
             #[cfg(all(feature = "apple", target_vendor = "apple"))]
             let f0 = first + have;
@@ -2197,33 +2377,108 @@ impl Encoder {
                 });
                 let abr_steady = self.abr_steady;
                 let is_cbr = matches!(self.mode, Mode::Cbr(_));
-                self.ahead.extend(parallel(psy.len(), self.threads, |i| {
-                    let sb0 = &subbands[2 * i..2 * i + 3];
-                    if channels == 2 {
-                        shared.analyze(&[sb0, &subbands[n_gr + 2 * i..n_gr + 2 * i + 3]], &psy[i], &surges[i], lowest, abr_steady, is_cbr)
-                    } else {
-                        shared.analyze(&[sb0], &psy[i], &surges[i], lowest, abr_steady, is_cbr)
-                    }
-                }));
+                #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+                let prepped = prepped.take().map(|all| all.into_iter().map(|prep| Lent::new(Some(prep))).collect::<Vec<_>>());
+                let home = self.home();
+                let have = self.ahead.len();
+                let analyze = || {
+                    parallel_near(psy.len(), self.threads, |i| home(have + i), |i| {
+                        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+                        if let Some(prepped) = &prepped {
+                            return shared.analyze_rest(prepped[i].take().expect("a frame is analysed once"), lowest, abr_steady, is_cbr);
+                        }
+                        let sb0 = &subbands[2 * i..2 * i + 3];
+                        if channels == 2 {
+                            shared.analyze(&[sb0, &subbands[n_gr + 2 * i..n_gr + 2 * i + 3]], &psy[i], &surges[i], lowest, abr_steady, is_cbr)
+                        } else {
+                            shared.analyze(&[sb0], &psy[i], &surges[i], lowest, abr_steady, is_cbr)
+                        }
+                    })
+                };
+                #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+                let analyses = {
+                    let old = core::mem::take(&mut self.old);
+                    both(self.threads, analyze, move || drop(old)).0
+                };
+                #[cfg(all(feature = "apple", target_vendor = "apple"))]
+                let analyses = analyze();
+                self.ahead.extend(analyses);
             }
         }
+
+        // What one go needs of the new frames; otherwise they are done with here.
+        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+        let new = if in_one_go {
+            (psy, surges, subbands)
+        } else {
+            self.psy.extend(psy);
+            self.surge.extend(surges);
+            (Vec::new(), Vec::new(), subbands)
+        };
+        // While this chunk is decided, which is partly the work of one thread, the others hear the next one, where
+        // the input is there already. The model goes through the same frames in the same order as without this.
+        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+        let ahead_of_time = {
+            let next = first + chunk;
+            cfg!(feature = "std") && self.threads > 1 && !last && chunk == self.chunk && known == chunk + self.look && self.input.end() >= CENTRE + 1152 * (next + chunk + self.look - 1) + NEED
+        };
+        #[cfg(all(feature = "apple", target_vendor = "apple"))]
+        let ahead_of_time = false;
+        let (mut levels, mut bodies) = if ahead_of_time {
+            #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+            {
+                let (mut listener, mut windows) = (core::mem::take(&mut self.listener), core::mem::take(&mut self.windows));
+                let input = core::mem::replace(&mut self.input, Input { pcm: Vec::new(), start: 0 });
+                let spaces = core::mem::replace(&mut self.spaces, Spaces::new(0));
+                let (shared, model, threads) = (self.shared.clone(), self.model.clone(), self.threads);
+                let (f0, n) = (first + known, chunk);
+                // With a constant bitrate much of the deciding is the work of one thread, and then the start of the
+                // analysis, which does not wait for `lowest`, fits beside it too. Otherwise the threads are busy, and
+                // it is faster to do all of the analysis of a frame in one go.
+                let prepare = matches!(self.mode, Mode::Cbr(_));
+                let home = self.home();
+                let mut before = self.before;
+                let (decided, (psy, subbands, surges, prepped)) = both(
+                    threads,
+                    || if in_one_go { self.decide_in_one_go(chunk, known, &new) } else { self.decide(chunk, known) },
+                    || {
+                        let (psy, subbands) = Self::hear(&shared, &model, &input, threads, &spaces, &mut listener, &mut windows, f0, n, Default::default());
+                        if !prepare {
+                            return (psy, subbands, Vec::new(), None);
+                        }
+                        let surges = shared.surges(&mut before, &psy);
+                        let (n_gr, channels) = (2 * psy.len() + 1, shared.channels);
+                        let prepped = parallel_near(psy.len(), threads, |i| home(known + i), |i| {
+                            let sb0 = &subbands[2 * i..2 * i + 3];
+                            if channels == 2 {
+                                shared.analyze_prep(&[sb0, &subbands[n_gr + 2 * i..n_gr + 2 * i + 3]], &psy[i], &surges[i])
+                            } else {
+                                shared.analyze_prep(&[sb0], &psy[i], &surges[i])
+                            }
+                        });
+                        (psy, Vec::new(), surges, Some(prepped))
+                    },
+                );
+                self.heard = Some(Heard { from: self.origin + f0 as u64, frames: n, psy, subbands, surges, prepped });
+                (self.listener, self.windows, self.input, self.spaces, self.before) = (listener, windows, input, spaces, before);
+                decided
+            }
+            #[cfg(all(feature = "apple", target_vendor = "apple"))]
+            unreachable!()
+        } else if in_one_go {
+            #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+            {
+                self.decide_in_one_go(chunk, known, &new)
+            }
+            #[cfg(all(feature = "apple", target_vendor = "apple"))]
+            unreachable!()
+        } else {
+            self.decide(chunk, known)
+        };
+        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+        let (psy, surges) = (new.0, new.1);
         self.psy.extend(psy);
         self.surge.extend(surges);
-
-        let mut levels = match self.mode {
-            Mode::Cbr(kbps) => self.constant(kbps, chunk, known),
-            _ => self.variable(chunk, known),
-        };
-        let written = core::mem::take(&mut self.bodies);
-        let mut bodies = if written.len() == chunk && chunk > 0 {
-            written
-        } else {
-            parallel(chunk, self.threads, |i| {
-                let mut w = BitWriter::with_capacity(levels[i].point.bytes + 8);
-                self.shared.write(&self.ahead[i], &levels[i], &mut w);
-                w.bytes
-            })
-        };
         let mut bytes = 0;
         for (i, (body, l)) in bodies.iter_mut().zip(&mut levels).enumerate() {
             bytes += self.place(i, body, l);
@@ -2272,6 +2527,103 @@ impl Encoder {
         }
     }
 
+    /// Whose frame `f` of the chunk is, for `parallel_near`: a dozen frames in a row go to one thread, and a
+    /// frame keeps its thread from chunk to chunk.
+    fn home(&self) -> impl Fn(usize) -> usize + Sync + Send {
+        let (start, each) = ((self.origin as usize).wrapping_add(self.first), (self.chunk / self.threads.max(1)).max(1));
+        move |f| start.wrapping_add(f) / each
+    }
+
+    /// The levels of the frames of a chunk, and their main data.
+    fn decide(&mut self, chunk: usize, known: usize) -> (Vec<Level>, Vec<Vec<u8>>) {
+        let levels = match self.mode {
+            Mode::Cbr(kbps) => self.constant(kbps, chunk, known),
+            _ => self.variable(chunk, known),
+        };
+        let bodies = parallel_near(chunk, self.threads, self.home(), |i| {
+            let mut w = BitWriter::with_capacity(levels[i].point.bytes + 8);
+            self.shared.write(&self.ahead[i], &levels[i], &mut w);
+            w.bytes
+        });
+        (levels, bodies)
+    }
+
+    /// `decide` for a constant quality, where a frame needs nothing of the others: each of the `new` frames is
+    /// analysed, and each frame of the chunk coded, by the same thread in one go. What it made for the analysis
+    /// is then still in the cache of its core, not in that of another.
+    #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+    fn decide_in_one_go(&mut self, chunk: usize, known: usize, new: &(Vec<Frame>, Vec<Surge>, Vec<Subbands>)) -> (Vec<Level>, Vec<Vec<u8>>) {
+        let (psy, surges, subbands) = new;
+        let old = core::mem::take(&mut self.old);
+        let (shared, ahead, threads) = (&self.shared, &self.ahead, self.threads);
+        let have = ahead.len();
+        debug_assert!(have + psy.len() == known.max(have));
+        let (most, price) = (self.room(320, false), shared.prices[0]);
+        let (lowest, abr_steady) = (self.lowest, self.abr_steady);
+        let (n_gr, channels) = (2 * psy.len() + 1, shared.channels);
+        let home = self.home();
+        let frames = || {
+            parallel_near(have + psy.len(), threads, &home, |f| {
+                let new = (f >= have).then(|| {
+                    let i = f - have;
+                    let sb = [&subbands[2 * i..2 * i + 3], &subbands[(channels - 1) * n_gr + 2 * i..(channels - 1) * n_gr + 2 * i + 3]];
+                    shared.analyze(&sb[..channels], &psy[i], &surges[i], lowest, abr_steady, false)
+                });
+                let coded = (f < chunk).then(|| shared.quality_frame(new.as_ref().unwrap_or_else(|| &ahead[f]), price, most));
+                (new, coded)
+            })
+        };
+        let (found, ()) = both(threads, frames, move || drop(old));
+        let (mut levels, mut bodies) = (Vec::with_capacity(chunk), Vec::with_capacity(chunk));
+        for (new, coded) in found {
+            self.ahead.extend(new);
+            if let Some((level, body)) = coded {
+                levels.push(level);
+                bodies.push(body);
+            }
+        }
+        (levels, bodies)
+    }
+
+    /// What the model hears in `n` frames from frame `f0`, and their subbands: all granules of the first channel,
+    /// then those of the second. The filterbank needs only the input, so it runs beside the model: each start of
+    /// the threads costs time. `old` is freed beside them.
+    #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+    #[allow(clippy::too_many_arguments)]
+    fn hear(
+        shared: &Shared,
+        model: &Model,
+        input: &Input,
+        threads: usize,
+        spaces: &Spaces<alloc::boxed::Box<PsyScratch>>,
+        listener: &mut model::State,
+        windows: &mut Vec<model::Windows>,
+        f0: usize,
+        n: usize,
+        old: (Vec<Analysis>, Vec<Level>),
+    ) -> (Vec<Frame>, Vec<Subbands>) {
+        let n_gr = if n == 0 { 0 } else { 2 * n + 1 };
+        let (psy, (subbands, ())) = both(
+            threads,
+            || Self::listen(model, input, shared.channels == 2, threads, spaces, listener, windows, f0, n),
+            || {
+                both(
+                    threads,
+                    || {
+                        parallel(n_gr * shared.channels, threads, |k| {
+                            let (ch, g) = (k / n_gr, k % n_gr);
+                            let mut s = [[0.0f32; 18]; 32];
+                            shared.bank.subbands(input.at(ch, BASE + (2 * f0 + g) * LINES, LINES + 480), &mut s);
+                            s
+                        })
+                    },
+                    move || drop(old),
+                )
+            },
+        );
+        (psy, subbands)
+    }
+
     /// Puts the main data of frame `i` of the chunk into the stream, and queues its header. Returns the size of
     /// the frame.
     fn place(&mut self, i: usize, body: &mut Vec<u8>, l: &mut Level) -> usize {
@@ -2285,8 +2637,11 @@ impl Encoder {
             }
         };
         let room = self.room(kbps, pad);
-        let bits: Vec<usize> = l.choice.iter().map(|c| c.bits).collect();
-        let keep = safe_parts(&bits, (held + room) * 8 - bits.iter().sum::<usize>());
+        // no memory from the system for what is four numbers and 36 bytes: this is the work of one thread
+        let mut bits = [0usize; 4];
+        bits.iter_mut().zip(&l.choice).for_each(|(b, c)| *b = c.bits);
+        let bits = &bits[..l.choice.len()];
+        let keep = safe_parts(bits, (held + room) * 8 - bits.iter().sum::<usize>());
         if keep < bits.len() {
             for (c, g) in l.choice.iter_mut().zip(&self.ahead[i].sets[l.ms as usize]).skip(keep) {
                 *c = g.nothing();
@@ -2296,7 +2651,7 @@ impl Encoder {
             *body = w.bytes;
         }
         let blocks = self.ahead[i].blocks;
-        let mut w = BitWriter::default();
+        let mut w = BitWriter::with_capacity(4 + side);
         w.put(0xfffb, 16);
         w.put(KBPS.iter().position(|&k| k == kbps).unwrap() as u32 + 1, 4);
         w.put(self.rate as u32, 2);
@@ -2322,9 +2677,9 @@ impl Encoder {
     fn variable(&mut self, chunk: usize, known: usize) -> Vec<Level> {
         let most = self.room(320, false);
         if self.average.is_none() {
-            let price = self.shared.prices[0];
             #[cfg(all(feature = "apple", target_vendor = "apple"))]
             {
+                let price = self.shared.prices[0];
                 let mut levels: Vec<Level> = {
                     let (shared, ahead, threads) = (&self.shared, &self.ahead, self.threads);
                     let batch: Vec<(&Analysis, f32)> = (0..chunk)
@@ -2396,40 +2751,7 @@ impl Encoder {
                 return levels;
             }
             #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
-            {
-                let (shared, ahead, threads) = (&self.shared, &self.ahead, self.threads);
-                // The level is final here, so its bits are written at once: a start of the threads only for
-                // that costs more than the writing.
-                let (levels, bodies) = parallel(chunk, threads, |i| {
-                    let short = ahead[i].blocks.iter().filter(|&&b| b == Block::Short).count();
-                    let base_p = price * shared.tables.shape.vbr_short.p_pow(0.5 * short as f32);
-                    let (mut p, mut step) = (base_p, 1.1);
-                    let mut first = true;
-                    loop {
-                        if !first && p < DEAR {
-                            let draft = shared.level(&ahead[i], p, false);
-                            if draft.point.bytes > most + 32 || !draft.point.distortion.is_finite() {
-                                p = if p < 1e6 * base_p { p * step } else { DEAR };
-                                step *= 1.05;
-                                continue;
-                            }
-                        }
-                        first = false;
-                        let l = shared.level(&ahead[i], p, true);
-                        if l.point.bytes <= most && l.point.distortion.is_finite() || p >= DEAR {
-                            let mut w = BitWriter::with_capacity(l.point.bytes + 8);
-                            shared.write(&ahead[i], &l, &mut w);
-                            return (l, w.bytes);
-                        }
-                        p = if p < 1e6 * base_p { p * step } else { DEAR };
-                        step *= 1.05;
-                    }
-                })
-                .into_iter()
-                .unzip();
-                self.bodies = bodies;
-                return levels;
-            }
+            unreachable!("a constant quality is decided by `decide_in_one_go`");
         }
         // Frames were analysed from `lowest` on, which the chunks before chose. Where the price may come near it,
         // as after a change to sound that is easier to code, they are analysed from the start: cut short, they got
@@ -2442,6 +2764,8 @@ impl Encoder {
             self.relax(known, level.saturating_sub(2));
             self.average.clone().unwrap()
         };
+        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+        let home = self.home();
         let (shared, ahead, threads) = (&self.shared, &self.ahead, self.threads);
         let code = |price: f32, full: bool| {
             #[cfg(all(feature = "apple", target_vendor = "apple"))]
@@ -2475,7 +2799,7 @@ impl Encoder {
                 levels
             }
             #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
-            parallel(chunk, threads, |i| {
+            parallel_near(chunk, threads, &home, |i| {
                 // the price that was asked for; more only for frames that are too big
                 let short = ahead[i].blocks.iter().filter(|&&b| b == Block::Short).count();
                 let (mut p, mut step) = (price * shared.tables.shape.vbr_short.p_pow(0.5 * short as f32), 1.1);
@@ -2607,13 +2931,15 @@ impl Encoder {
         }
         let placeholder = || Analysis { sets: Vec::new(), blocks: [Block::Long; 2], guess: [Guess::default(); LEVELS], lowest: 0 };
         let taken: Vec<Analysis> = few.iter().map(|&i| core::mem::replace(&mut self.ahead[i], placeholder())).collect();
+        #[cfg(feature = "std")]
+        let home = self.home();
         let (shared, threads) = (&self.shared, self.threads);
         #[cfg(feature = "std")]
         let new = if threads <= 1 || few.len() <= 1 {
             taken.into_iter().map(|a| shared.reanalyze_lowest0(a)).collect::<Vec<_>>()
         } else {
             let items: Vec<_> = taken.into_iter().map(std::sync::Mutex::new).collect();
-            parallel(items.len(), threads, |k| shared.reanalyze_lowest0(core::mem::replace(&mut *items[k].lock().unwrap(), placeholder())))
+            parallel_near(items.len(), threads, |k| home(few[k]), |k| shared.reanalyze_lowest0(core::mem::replace(&mut *items[k].lock().unwrap(), placeholder())))
         };
         #[cfg(not(feature = "std"))]
         let new: Vec<Analysis> = {
@@ -2629,6 +2955,7 @@ impl Encoder {
     fn constant(&mut self, kbps: u32, chunk: usize, known: usize) -> Vec<Level> {
         let (first, threads, reservoir) = (self.first, self.threads, self.reservoir(kbps));
         let capacity: Vec<usize> = (first..first + known).map(|f| self.room(kbps, self.padding(f))).collect();
+        let home = self.home();
         let shared = &self.shared;
         // `near`: consider only levels close to this one, and the last.
         // Prune dominated points (never pruning the emergency exit LEVELS - 1) for exact faster DP.
@@ -2679,7 +3006,7 @@ impl Encoder {
                     } else {
                         let items: Vec<Analysis> = taken.iter_mut().map(|a| a.take().unwrap()).collect();
                         let mutex_items: Vec<_> = items.into_iter().map(std::sync::Mutex::new).collect();
-                        parallel(mutex_items.len(), threads, |k| {
+                        parallel_near(mutex_items.len(), threads, |k| home(few[k]), |k| {
                             let a = core::mem::replace(&mut *mutex_items[k].lock().unwrap(), placeholder());
                             shared.reanalyze_lowest0(a)
                         })
@@ -2728,7 +3055,7 @@ impl Encoder {
                 shared.levels_batch(&batch, true, threads)
             };
             #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
-            let levels = parallel(new.len(), threads, |k| shared.level(&self.ahead[new[k]], shared.prices[want[new[k]]], true));
+            let levels = parallel_near(new.len(), threads, |k| home(new[k]), |k| shared.level(&self.ahead[new[k]], shared.prices[want[new[k]]], true));
             let mut miss = 0.0;
             for (&i, l) in new.iter().zip(levels) {
                 // correct what is expected of the other levels
@@ -2788,7 +3115,8 @@ impl Encoder {
                     lvl
                 } else {
                     let ms = t[p0].ms;
-                    let choice = (0..n).map(|k| core::mem::take(&mut t[path[k]].choice[k])).collect();
+                    // a copy: taking it would also write an empty one in its place, which is as large
+                    let choice = (0..n).map(|k| t[path[k]].choice[k].clone()).collect();
                     Level { ms, point, choice }
                 };
                 if threads > 1 {
@@ -2931,6 +3259,35 @@ mod tests {
         assert!(parallel(0, 4, |i| i).is_empty());
         let panic = std::panic::catch_unwind(|| parallel(50, 4, |i| assert!(i != 31, "frame {i}"))).unwrap_err();
         assert_eq!(panic.downcast_ref::<std::string::String>().map(|s| &s[..]), Some("frame 31"));
+    }
+
+    #[test]
+    fn frames_with_a_home_come_back_in_order_each_once() {
+        extern crate std;
+        use super::parallel_near;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        // outside of a pool, and without the feature, it is `parallel`
+        assert!(parallel_near(100, 4, |i| i / 7, |i| i * i).into_iter().eq((0..100).map(|i| i * i)));
+        #[cfg(feature = "rayon")]
+        for threads in [2, 3, 8] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| {
+                // all at one thread, one each, in rows, and homes beyond the number of threads
+                for home in [|_: usize| 0, |i: usize| i, |i: usize| i / 12, |i: usize| usize::MAX - i] {
+                    for n in [0, 1, 2, threads, 50, 1000] {
+                        let calls = AtomicUsize::new(0);
+                        let out = parallel_near(n, threads, home, |i| {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            i * i
+                        });
+                        assert!(out.into_iter().eq((0..n).map(|i| i * i)), "{threads} threads, {n} items");
+                        assert_eq!(calls.load(Ordering::Relaxed), n);
+                    }
+                }
+                let panic = std::panic::catch_unwind(|| parallel_near(50, threads, |i| i / 5, |i| assert!(i != 31, "frame {i}"))).unwrap_err();
+                assert_eq!(panic.downcast_ref::<std::string::String>().map(|s| &s[..]), Some("frame 31"));
+            });
+        }
     }
 
     #[test]
